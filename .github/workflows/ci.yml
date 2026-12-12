@@ -32,3 +32,21 @@ jobs:
       - run: pytest
         env:
           OPENPREDICATE_SPEC: spec
+
+  package:
+    # What PyPI would receive: build the wheel, install it alone, and use the shipped grammar.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install build && python -m build
+      - run: |
+          python -m venv /tmp/wheel && /tmp/wheel/bin/pip install dist/*.whl
+          cd /tmp && /tmp/wheel/bin/python -c "
+          import openpredicate, openpredicate.sql
+          assert openpredicate.grammar()['\$id'].endswith('/v' + openpredicate.GRAMMAR_VERSION + '/open-predicate-schema.json')
+          assert openpredicate.Validator().validate({'a': {'\$eqq': 1}}).condition == 'malformed-query'
+          print('wheel ok')
+          "
