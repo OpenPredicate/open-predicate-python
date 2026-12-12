@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - run: pip install -e '.[dev]'
+      - run: pip install -e '.[dev,mcp]'
       - run: pytest
         env:
           OPENPREDICATE_SPEC: spec

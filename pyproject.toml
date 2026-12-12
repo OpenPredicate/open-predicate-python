@@ -27,7 +27,9 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-mcp = ["mcp>=1.2"]
+# The FastMCP example. fastmcp needs Python 3.11; on 3.10 the extra installs nothing, and the
+# example's tests skip.
+mcp = ["fastmcp>=4.2; python_version >= '3.11'"]
 
 [project.urls]
 Homepage = "https://openpredicate.tech"
