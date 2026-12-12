@@ -80,8 +80,9 @@ FILTERS = [
 @pytest.mark.skipif(shutil.which("node") is None, reason="the specification's evaluator is JavaScript")
 def test_answers_agree_with_the_specifications_example_evaluator():
     script = (
-        f"import {{ RECORDS }} from {json.dumps(str(SPEC / 'examples/mcp-server/pets.mjs'))};"
-        f"import {{ evaluate }} from {json.dumps(str(SPEC / 'examples/http-server/evaluate.mjs'))};"
+        # file:// URLs: a relative $OPENPREDICATE_SPEC would otherwise read as a package name.
+        f"import {{ RECORDS }} from {json.dumps((SPEC / 'examples/mcp-server/pets.mjs').resolve().as_uri())};"
+        f"import {{ evaluate }} from {json.dumps((SPEC / 'examples/http-server/evaluate.mjs').resolve().as_uri())};"
         f"const filters = {json.dumps(FILTERS)};"
         "console.log(JSON.stringify({ records: RECORDS, ids: filters.map((f) => evaluate(RECORDS, f).map((r) => r.id).sort()) }));"
     )
