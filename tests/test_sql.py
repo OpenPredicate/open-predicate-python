@@ -1,5 +1,6 @@
-"""What the vectors do not reach: GLOB escaping, the allowlist inside quantifiers, and the
-operands and operators this backend rejects rather than guesses at."""
+"""What the vectors do not reach: pattern escaping, collation, the allowlist inside quantifiers,
+and the operands and operators a backend rejects rather than guesses at. Every search runs on each
+backend in ``store.BACKENDS``."""
 
 import json
 import shutil
@@ -7,21 +8,21 @@ import subprocess
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.dialects import sqlite
+from sqlalchemy.dialects import postgresql, sqlite
 
 from openpredicate import Problem
 from openpredicate.sql import Binding, compile_filter, parse_path
 
 from conftest import SPEC
-from store import Store, pets
+from store import BACKENDS, Store, pets
 
 RECORDS = [
-    {"id": "r1", "name": "a*b", "status": "x", "tags": ["Big", "small"], "items": [{"sku": "A1", "qty": 3}]},
-    {"id": "r2", "name": "aXb", "status": "x", "tags": [], "items": [{"sku": "B1", "qty": 5}, {"sku": "A2", "qty": 1}]},
-    {"id": "r3", "name": "A[b]?", "status": "y", "items": []},
+    {"id": "r1", "name": "a*b", "status": "x", "tags": ["Big", "small"], "items": [{"sku": "A1", "qty": 3}], "pair": ["p", "q"]},
+    {"id": "r2", "name": "aXb", "status": "x", "tags": [], "items": [{"sku": "B1", "qty": 5}, {"sku": "A2", "qty": 1}], "pair": {"0": "p"}},
+    {"id": "r3", "name": "A[b]?", "status": "Y", "items": []},
     {"id": "r4", "name": "z", "status": "y", "tags": ["x"], "items": [{"sku": "C1"}]},
 ]
-store = Store(RECORDS)
+stores = {b: Store(RECORDS, b) for b in BACKENDS}
 
 
 @pytest.mark.parametrize(
@@ -44,10 +45,49 @@ store = Store(RECORDS)
         # which does not satisfy $every; r3's empty array satisfies it vacuously.
         ({"items": {"$every": {"qty": {"$gt": 0}}}}, ["r1", "r2", "r3"]),
         ({"items": {"$some": {"qty": {"$gt": 0}}}}, ["r1", "r2"]),
+        # §5.2: code point order, whatever the database's collation. Under en_US, "A[b]?" sorts
+        # after "a" and "a*b" before "Z".
+        ({"name": {"$lt": "a"}}, ["r3"]),
+        ({"name": {"$gt": "Z"}}, ["r1", "r2", "r4"]),
+        ({"status": {"$lt": "x"}}, ["r3"]),
+        # §3.4: a key needs an object and an index an array, as the specification's evaluator has it.
+        ({"pair[0]": "p"}, ["r1"]),
+        ({"pair.0": "p"}, ["r2"]),
+        # A quantifier or $size on a value that is not an array is UNKNOWN, never an error.
+        ({"name": {"$some": {"$eq": "z"}}}, []),
+        ({"$not": {"name": {"$size": 1}}}, []),
+        ({"pair": {"$size": 2}}, ["r1"]),
     ],
 )
-def test_matches(filter, ids):
-    assert store.search(filter) == ids
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_matches(filter, ids, backend):
+    assert stores[backend].search(filter) == ids
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_typed_string_column_orders_by_code_point_too(backend):
+    assert stores[backend].search({"status": {"$lt": "x"}}, "hybrid") == ["r3"]
+
+
+ESCAPES = [{"id": "e1", "s": "100%"}, {"id": "e2", "s": "1000"}, {"id": "e3", "s": "a_b"}, {"id": "e4", "s": "axb"}, {"id": "e5", "s": "back\\slash"}]
+escapes = {b: Store(ESCAPES, b) for b in BACKENDS}
+
+
+@pytest.mark.parametrize(
+    "filter,ids",
+    [
+        ({"s": {"$like": "100\\%"}}, ["e1"]),
+        ({"s": {"$like": "100%"}}, ["e1", "e2"]),
+        ({"s": {"$like": "a\\_b"}}, ["e3"]),
+        ({"s": {"$like": "a_b"}}, ["e3", "e4"]),
+        ({"s": {"$like": "back\\\\slash"}}, ["e5"]),
+        ({"s": {"$ilike": "A\\_B"}}, ["e3"]),
+        ({"s": {"$contains": "_"}}, ["e3"]),
+    ],
+)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_like_escapes(filter, ids, backend):
+    assert escapes[backend].search(filter) == ids
 
 
 def test_operands_and_paths_are_bound_not_written_into_the_sql():
@@ -55,6 +95,39 @@ def test_operands_and_paths_are_bound_not_written_into_the_sql():
     compiled = select(pets.c.id).where(clause).compile(dialect=sqlite.dialect())
     assert "DROP" not in str(compiled) and '$."name"' not in str(compiled)
     assert "'; DROP TABLE pets; --" in compiled.params.values()
+
+
+def test_operands_and_paths_are_bound_on_postgresql_too():
+    hostile = "'; DROP TABLE pets; --"
+    filter = {"$and": [{"name": {"$in": [hostile]}}, {"name": {"$like": hostile}}, {"name": {"$lt": hostile}}, {"meta": {"$eq": {"k": hostile}}}, {"name": {"$contains": hostile}}]}
+    clause = compile_filter(filter, Binding(fields=["name", "meta"], document=pets.c.doc, dialect="postgresql"))
+    compiled = select(pets.c.id).where(clause).compile(dialect=postgresql.dialect())
+    assert "DROP" not in str(compiled) and "name" not in str(compiled).replace("pets.", "")
+    assert "name" in compiled.params.values()
+
+
+@pytest.mark.skipif("postgresql" not in BACKENDS, reason="needs OPENPREDICATE_POSTGRES_URL")
+def test_a_json_column_is_cast_to_jsonb():
+    from sqlalchemy import JSON, Column, MetaData, String, Table
+
+    store = stores["postgresql"]
+    table = Table("op_json_doc", MetaData(), Column("id", String, primary_key=True), Column("doc", JSON))
+    table.drop(store.engine, checkfirst=True)
+    table.create(store.engine)
+    try:
+        with store.engine.begin() as conn:
+            conn.execute(table.insert(), [{"id": r["id"], "doc": r} for r in RECORDS])
+            clause = compile_filter({"tags": {"$eq": ["Big", "small"]}, "name": {"$like": "a_b"}}, Binding(fields=["tags", "name"], document=table.c.doc, dialect="postgresql"))
+            assert list(conn.execute(select(table.c.id).where(clause)).scalars()) == ["r1"]
+            clause = compile_filter({"items": {"$some": {"qty": {"$gt": 4}}}}, Binding(fields=["items.*"], document=table.c.doc, dialect="postgresql"))
+            assert list(conn.execute(select(table.c.id).where(clause)).scalars()) == ["r2"]
+    finally:
+        table.drop(store.engine)
+
+
+def test_a_dialect_is_checked():
+    with pytest.raises(ValueError):
+        Binding(fields=["a"], dialect="mysql")
 
 
 def problem(filter, binding):
@@ -101,7 +174,7 @@ STRUCTURED = [
     {"id": "s5", "meta": {"a": "1", "b": [1, None]}},
     {"id": "s6"},
 ]
-structured = Store(STRUCTURED)
+structured = {b: Store(STRUCTURED, b) for b in BACKENDS}
 STRUCTURAL_FILTERS = [
     {"meta": {"$eq": {"a": 1, "b": [1, None]}}},  # member order ignored, 1 == 1.0, a nested null is a value
     {"meta": {"$ne": {"a": 1}}},  # null and absent are UNKNOWN, not unequal
@@ -117,8 +190,9 @@ EXPECTED = [["s1", "s2"], ["s1", "s2", "s5"], ["s1"], ["s2", "s3"], ["s1", "s2",
 
 
 @pytest.mark.parametrize("filter,ids", list(zip(STRUCTURAL_FILTERS, EXPECTED)))
-def test_structural_equality(filter, ids):
-    assert structured.search(filter) == ids
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_structural_equality(filter, ids, backend):
+    assert structured[backend].search(filter) == ids
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="the specification's evaluator is JavaScript")
@@ -130,7 +204,8 @@ def test_structural_equality_agrees_with_the_specifications_example_evaluator():
     )
     theirs = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True).stdout)
     assert theirs == EXPECTED
-    assert [structured.search(f) for f in STRUCTURAL_FILTERS] == theirs
+    for store in structured.values():
+        assert [store.search(f) for f in STRUCTURAL_FILTERS] == theirs
 
 
 def test_scalars_inside_an_operand_are_bound():
