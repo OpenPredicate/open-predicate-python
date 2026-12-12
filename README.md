@@ -92,6 +92,11 @@ package over HTTP (`tests/conformance_server.py`). They read the vectors from a 
 [OpenPredicate/open-predicate](https://github.com/OpenPredicate/open-predicate), at
 `$OPENPREDICATE_SPEC` or `../open-predicate`.
 
+## Releasing
+
+See [RELEASING.md](./RELEASING.md). PyPI publishing is by trusted publishing from `release.yml`; nothing
+has been published yet.
+
 ## License
 
 MIT
