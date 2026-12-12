@@ -45,10 +45,11 @@ except Problem as problem:
 
 **What it implements:** `core`, `strings`, `ranges` and `collections`, the profiles the generator
 offers by default, over SQLite: documents in a JSON column, and typed columns. Every vector of the
-four profiles passes. What it does not do, and rejects rather than guesses at:
+four profiles passes. Equality is structural for array and object operands too (§5.1): the
+operand is a literal, so its shape is unrolled into SQL, and every scalar in it is still bound.
+What it does not do, and rejects rather than guesses at:
 
 - `$exists` on a typed column, which stores absent and null alike (§4.2): `unsupported-operator`.
-- An array or object operand to `$eq`, `$ne`, `$in` or `$nin`: `unsupported-operator`.
 - `regex`, `types`, `refs` and `text`: not offered, so `unsupported-operator`.
 
 `$like` compiles to SQLite's `GLOB`, which is case-sensitive without the `case_sensitive_like`

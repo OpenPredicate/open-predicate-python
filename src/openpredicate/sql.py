@@ -195,23 +195,43 @@ class _Json:
     def is_class(self, klass: str) -> ColumnElement:
         return self.type.in_(_JSON_TYPES[klass])
 
+    path_text = "$"
+
     def elements(self):
         """``json_each`` over this value, which must be an array."""
         args = (self.source, self.path) if self.path is not None else (self.source,)
         return func.json_each(*args).table_valued("value", "type").alias()
 
+    def child(self, segment: str | int) -> _Json:
+        """The member or element ``segment`` of this value, read from the same JSON."""
+        return _at(self.source, self.path_text + _segment(segment, str(segment)))
+
+    def length(self) -> ColumnElement:
+        args = (self.source, self.path) if self.path is not None else (self.source,)
+        return func.json_array_length(*args)
+
+    def member_count(self) -> ColumnElement:
+        args = (self.source, self.path) if self.path is not None else (self.source,)
+        return select(func.count()).select_from(func.json_each(*args).table_valued("key").alias()).scalar_subquery()
+
+
+def _segment(s: str | int, label: str) -> str:
+    if isinstance(s, int):
+        return f"[{s}]"
+    if '"' in s:
+        raise Problem("unknown-field", f"{label}: a key containing a double quote cannot be addressed here.", "")
+    return f'."{s}"'
+
+
+def _at(source: ColumnElement, path_text: str) -> _Json:
+    path = bindparam(None, path_text, type_=String, unique=True)
+    acc = _Json(func.json_type(source, path), func.json_extract(source, path), source, path)
+    acc.path_text = path_text
+    return acc
+
 
 def _document(source: ColumnElement, segments: list[str | int], label: str) -> _Json:
-    parts = ["$"]
-    for s in segments:
-        if isinstance(s, int):
-            parts.append(f"[{s}]")
-        elif '"' in s:
-            raise Problem("unknown-field", f"{label}: a key containing a double quote cannot be addressed here.", "")
-        else:
-            parts.append(f'."{s}"')
-    path = bindparam(None, "".join(parts), type_=String, unique=True)
-    return _Json(func.json_type(source, path), func.json_extract(source, path), source, path)
+    return _at(source, "$" + "".join(_segment(s, label) for s in segments))
 
 
 class _Element(_Json):
@@ -344,8 +364,6 @@ class _Compiler:
         """§5.1, §4.2, §4.3: absent is UNKNOWN; null is UNKNOWN unless the operand is null; a
         different type is FALSE."""
         klass = _class_of(operand)
-        if klass in ("array", "object"):
-            raise Problem("unsupported-operator", "Comparing with an array or object operand is not supported by this backend.", self.at(path))
         if isinstance(acc, _Typed):
             if klass == "null":
                 return acc.value.is_(None)
@@ -353,11 +371,32 @@ class _Compiler:
             return acc.value == literal(operand)
         if klass == "null":
             return case((acc.type.is_(None), null()), else_=acc.type == "null") if acc.can_be_absent else acc.type == "null"
-        if klass == "boolean":
+        if klass in ("array", "object"):
+            compared = func.coalesce(self.structural(acc, operand, path), false())
+        elif klass == "boolean":
             compared = acc.type == ("true" if operand else "false")
         else:
             compared = case((acc.is_class(klass), acc.value == literal(operand)), else_=false())
         return case((acc.unknown(), null()), else_=compared)
+
+    def structural(self, acc: _Json, operand: Any, path: tuple) -> ColumnElement:
+        """§5.1: structural equality with a value present at the top. Object members compare
+        irrespective of order, arrays element by element, numbers by value, and a null nested
+        inside is a value like any other. The operand is a literal, so its shape is unrolled into
+        SQL; every scalar in it is still a bound parameter. NULL here means a member is missing,
+        and the caller reads it as FALSE."""
+        klass = _class_of(operand)
+        if klass == "null":
+            return acc.type == "null"
+        if klass == "boolean":
+            return acc.type == ("true" if operand else "false")
+        if klass in ("number", "string"):
+            return and_(acc.is_class(klass), acc.value == literal(operand))
+        if klass == "array":
+            members = [self.structural(acc.child(i), m, path) for i, m in enumerate(operand)]
+            return and_(acc.type == "array", acc.length() == len(operand), *members)
+        members = [self.structural(acc.child(k), v, path) for k, v in operand.items()]
+        return and_(acc.type == "object", acc.member_count() == len(operand), *members)
 
     def order(self, acc, op: str, operand: Any, path: tuple) -> ColumnElement:
         """§5.2: two numbers or two strings, otherwise UNKNOWN. SQLite compares text byte by byte
@@ -410,8 +449,7 @@ class _Compiler:
         each = acc.elements()
         element = _Element(each.c.type, each.c.value, each.c.value)
         if op == "$size":
-            length = func.json_array_length(acc.source, acc.path) if acc.path is not None else func.json_array_length(acc.source)
-            body = self.constraint(_Typed(length, "number"), operand, path)
+            body = self.constraint(_Typed(acc.length(), "number"), operand, path)
         elif op == "$hasAll":
             # Every member of the operand equals some element: set semantics, two-valued.
             body = and_(*[self.has(acc, m, (*path, n)) for n, m in enumerate(operand)])
