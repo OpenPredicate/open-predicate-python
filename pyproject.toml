@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openpredicate"
+version = "0.1.0.dev0"
+description = "OpenPredicate for Python: validate filters, and compile them to SQLAlchemy Core with every operand bound."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Christos Gkoros" }]
+requires-python = ">=3.10"
+dependencies = [
+  "jsonschema>=4.18",
+  "rfc3339-validator>=0.1.4",
+  "sqlalchemy>=2.0",
+]
+keywords = ["openpredicate", "filter", "search", "json-schema", "sqlalchemy", "mcp"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Topic :: Database",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+mcp = ["mcp>=1.2"]
+
+[project.urls]
+Homepage = "https://openpredicate.tech"
+Specification = "https://openpredicate.tech/spec/"
+Source = "https://github.com/OpenPredicate/open-predicate-python"
+Issues = "https://github.com/OpenPredicate/open-predicate-python/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/openpredicate"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
