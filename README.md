@@ -12,6 +12,42 @@ in this repository, and as a `spec ambiguity` in
 [OpenPredicate/open-predicate](https://github.com/OpenPredicate/open-predicate/issues) if the prose
 is what is unclear.
 
+## Use
+
+```python
+from sqlalchemy import select
+from openpredicate import Problem, Validator, parse_strict
+from openpredicate.sql import Binding, compile_filter
+
+validator = Validator(pet_filter_schema, capabilities=pet_capabilities)   # generated, see below
+binding = Binding(
+    fields=["name", "status", "microchip", "tags", "shelter.*"],  # what a filter may name
+    document=pets.c.doc,                                          # a JSON column holding each record
+    columns={"status": pets.c.status},                            # paths promoted to typed columns
+)
+
+try:
+    filter = parse_strict(request_body)["filter"]   # a repeated member name is malformed-query
+    validator.check(filter)                         # grammar, then limits, then the generated schema
+    rows = conn.execute(select(pets).where(compile_filter(filter, binding)))
+except Problem as problem:
+    return 400, problem.to_dict()                   # application/problem+json, SPEC.md §8
+```
+
+- **`parse_strict`** rejects a repeated member name, which SPEC.md §2.3 requires and `json.loads`
+  does not do.
+- **`Validator`** checks the published grammar, then the §7 limits, then the resource's generated
+  filter schema, and raises a `Problem` naming one of the five §8 conditions, with a JSON Pointer
+  at the offending clause. Generate the filter schema from the resource's JSON Schema with
+  `npx @open-predicate/open-predicate <resource.schema.json> --out <resource>.filter.json`.
+- **`compile_filter`** returns an SQLAlchemy Core WHERE clause. Every operand and every JSON path
+  is a bound parameter. `Binding.fields` is required: a path outside it is `unknown-field`.
+
+**What it implements:** the `core` profile, over SQLite: documents in a JSON column, and typed
+columns. A typed column stores absent and null alike, so `$exists` on one is rejected rather than
+guessed (§4.2). An array or object operand to `$eq` is rejected as `unsupported-operator`. More
+profiles and PostgreSQL are in progress.
+
 ## Development
 
 ```bash
@@ -20,7 +56,9 @@ git clone https://github.com/OpenPredicate/open-predicate ../open-predicate   # 
 .venv/bin/pytest
 ```
 
-The tests read the specification's conformance vectors from a checkout of
+The tests run every conformance vector through SQLite, under a document-only binding and a hybrid
+of document and typed columns, and drive the specification's own conformance runner against the
+package over HTTP (`tests/conformance_server.py`). They read the vectors from a checkout of
 [OpenPredicate/open-predicate](https://github.com/OpenPredicate/open-predicate), at
 `$OPENPREDICATE_SPEC` or `../open-predicate`.
 
