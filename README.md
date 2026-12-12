@@ -55,6 +55,29 @@ four profiles passes. What it does not do, and rejects rather than guesses at:
 pragma. `$ilike` folds ASCII letters only, because SQLite's `lower()` does: say so in your
 capability document (§5.5). PostgreSQL is next.
 
+## An MCP server
+
+[`examples/fastmcp/`](./examples/fastmcp/server.py) is the Python counterpart of the
+specification's
+[`examples/mcp-server`](https://github.com/OpenPredicate/open-predicate/tree/main/examples/mcp-server):
+one `search_pets` tool, the same eight pets, the same generated `pet.filter.json`.
+
+```bash
+pip install 'openpredicate[mcp]'
+python examples/fastmcp/demo.py      # drives the server, and prints what an agent sees
+python examples/fastmcp/server.py    # stdio, for an MCP client
+```
+
+Two things in it are easy to get wrong:
+
+- **FastMCP can't take the filter schema from a type hint.** It builds a tool's schema through
+  pydantic, which can't embed a schema that refers to its own root (`"$ref": "#"`), and every
+  recursive filter schema does. So the example builds the tool from the function, then replaces
+  its `parameters` with the generated schema, verbatim and with its `$id`.
+- **Report a rejection as a `ToolError`.** FastMCP turns it into a tool result with
+  `isError: true`, so the model reads the §8 problem, condition and pointer included. A JSON-RPC
+  error would never reach the model.
+
 ## Development
 
 ```bash
