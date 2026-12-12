@@ -22,4 +22,8 @@ def grammar() -> dict:
     return _json.loads(text)
 
 
-__all__ = ["GRAMMAR_VERSION", "grammar"]
+from .parse import parse_strict  # noqa: E402
+from .problem import Problem  # noqa: E402
+from .validate import Validator  # noqa: E402
+
+__all__ = ["GRAMMAR_VERSION", "Problem", "Validator", "grammar", "parse_strict"]
