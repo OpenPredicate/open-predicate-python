@@ -43,10 +43,17 @@ except Problem as problem:
 - **`compile_filter`** returns an SQLAlchemy Core WHERE clause. Every operand and every JSON path
   is a bound parameter. `Binding.fields` is required: a path outside it is `unknown-field`.
 
-**What it implements:** the `core` profile, over SQLite: documents in a JSON column, and typed
-columns. A typed column stores absent and null alike, so `$exists` on one is rejected rather than
-guessed (§4.2). An array or object operand to `$eq` is rejected as `unsupported-operator`. More
-profiles and PostgreSQL are in progress.
+**What it implements:** `core`, `strings`, `ranges` and `collections`, the profiles the generator
+offers by default, over SQLite: documents in a JSON column, and typed columns. Every vector of the
+four profiles passes. What it does not do, and rejects rather than guesses at:
+
+- `$exists` on a typed column, which stores absent and null alike (§4.2): `unsupported-operator`.
+- An array or object operand to `$eq`, `$ne`, `$in` or `$nin`: `unsupported-operator`.
+- `regex`, `types`, `refs` and `text`: not offered, so `unsupported-operator`.
+
+`$like` compiles to SQLite's `GLOB`, which is case-sensitive without the `case_sensitive_like`
+pragma. `$ilike` folds ASCII letters only, because SQLite's `lower()` does: say so in your
+capability document (§5.5). PostgreSQL is next.
 
 ## Development
 
