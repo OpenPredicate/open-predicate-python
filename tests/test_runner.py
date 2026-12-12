@@ -11,13 +11,15 @@ from openpredicate.sql import IMPLEMENTED
 
 from conformance_server import serve
 from conftest import SPEC
+from store import BACKENDS
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="the runner is a Node CLI")
 @pytest.mark.parametrize("profile", IMPLEMENTED)
-def test_the_runner_passes_every_vector(profile):
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_the_runner_passes_every_vector(profile, backend):
     vectors = SPEC / "conformance" / f"{profile}.json"
-    server = serve(vectors)
+    server = serve(vectors, backend=backend)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         run = subprocess.run(

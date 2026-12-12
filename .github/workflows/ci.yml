@@ -33,6 +33,48 @@ jobs:
         env:
           OPENPREDICATE_SPEC: spec
 
+  postgresql:
+    # The same suite with every search also run on PostgreSQL: the vectors, the specification's
+    # runner, and the backend tests. en_US.UTF-8 is the database's collation on purpose, so a
+    # comparison that forgets COLLATE "C" orders by locale and fails.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: op
+          POSTGRES_DB: op
+          POSTGRES_INITDB_ARGS: --locale=en_US.UTF-8
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: OpenPredicate/open-predicate
+          path: spec
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - run: pip install -e '.[dev,postgresql]'
+      - run: pytest
+        env:
+          OPENPREDICATE_SPEC: spec
+          OPENPREDICATE_POSTGRES_URL: postgresql+psycopg://postgres:op@localhost:5432/op
+      - name: The PostgreSQL tests ran
+        env:
+          OPENPREDICATE_SPEC: spec
+          OPENPREDICATE_POSTGRES_URL: postgresql+psycopg://postgres:op@localhost:5432/op
+        run: test "$(pytest -q --collect-only -k postgresql | grep -c postgresql)" -gt 0
+
   package:
     # What PyPI would receive: build the wheel, install it alone, and use the shipped grammar.
     runs-on: ubuntu-latest

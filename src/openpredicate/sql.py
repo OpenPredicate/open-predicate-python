@@ -13,9 +13,11 @@ SQL's NULL carries UNKNOWN (SPEC.md §4.1): a comparison with NULL is NULL, NOT 
 a WHERE clause keeps only TRUE. So three-valued logic comes from SQL, and what the compiler adds is
 the type guards §4.3 asks for, the missing-versus-null distinction of §4.2, and `$unknownAs`.
 
-Documents are read with SQLite's JSON functions (``json_type``, ``json_extract``, ``json_each``).
-Operands and JSON paths are always bound parameters (§7); a path not in ``fields`` is
-``unknown-field``.
+Two engines are supported, named by ``Binding.dialect``. On SQLite, documents are read with the
+JSON1 functions (``json_type``, ``json_extract``, ``json_each``); on PostgreSQL, from a ``jsonb``
+column with ``->``, ``jsonb_typeof`` and ``jsonb_array_elements``, and equality is jsonb's own,
+which is already structural. Operands and JSON paths are always bound parameters (§7); a path not
+in ``fields`` is ``unknown-field``.
 
 Run ``validate.Validator`` first. This module assumes a filter the grammar accepts.
 """
@@ -33,19 +35,23 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    Text,
     and_,
     bindparam,
     case,
+    cast,
     exists,
     false,
     func,
     literal,
+    literal_column,
     not_,
     null,
     or_,
     select,
     true,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 
 from .problem import Problem, escape
 
@@ -57,6 +63,8 @@ PROFILES = {
 }
 IMPLEMENTED = ("core", "strings", "ranges", "collections")
 """The profiles this compiler implements in full (§2.1): those the generator offers by default."""
+
+DIALECTS = ("sqlite", "postgresql")
 
 _ORDER = {"$gt": "__gt__", "$gte": "__ge__", "$lt": "__lt__", "$lte": "__le__"}
 _JSON_TYPES = {"string": ["text"], "number": ["integer", "real"], "boolean": ["true", "false"], "null": ["null"], "array": ["array"], "object": ["object"]}
@@ -163,11 +171,20 @@ class Binding:
     ``vaccinations.vaccine`` for ``{"vaccinations": {"$some": {"vaccine": ...}}}``. ``columns``
     maps paths to typed columns; every other allowed path is read from ``document``, a JSON column
     holding the whole record.
+
+    ``dialect`` is the engine the clause will run on, ``"sqlite"`` or ``"postgresql"``
+    (``engine.dialect.name``). On PostgreSQL ``document`` should be ``jsonb``; a ``json`` column
+    is cast to it.
     """
 
     fields: Iterable[str]
     document: ColumnElement | None = None
     columns: Mapping[str, ColumnElement] = field(default_factory=dict)
+    dialect: str = "sqlite"
+
+    def __post_init__(self) -> None:
+        if self.dialect not in DIALECTS:
+            raise ValueError(f"dialect must be one of {', '.join(DIALECTS)}, not {self.dialect!r}")
 
     def allows(self, segments: list[str | int]) -> bool:
         form = _key_form(segments)
@@ -176,43 +193,83 @@ class Binding:
 
 
 # -- accessors: where a value comes from ----------------------------------------------------------
+#
+# A JSON value, read from a document or as an array's element. The compiler asks each one the same
+# questions (is it missing, null, of a class; does it equal or order against an operand), and each
+# engine answers in its own SQL.
 
 
-class _Json:
-    """A JSON value with a ``json_type`` and a ``json_extract``: a document path, or an element."""
+class _SqliteJson:
+    """A value with a ``json_type`` and a ``json_extract``: a document path, or an element."""
 
-    can_be_absent = True
+    def __init__(self, type_: ColumnElement | None, value: ColumnElement | None, source: ColumnElement, path: Any = None, path_text: str = "$", can_be_absent: bool = True) -> None:
+        self.type, self.value = type_, value
+        self.source, self.path, self.path_text = source, path, path_text
+        self.can_be_absent = can_be_absent
 
-    def __init__(self, type_: ColumnElement, value: ColumnElement, source: ColumnElement | None = None, path: Any = None) -> None:
-        self.type = type_
-        self.value = value
-        self.source, self.path = source, path
+    def missing(self) -> ColumnElement:
+        return self.type.is_(None)
+
+    def is_null(self) -> ColumnElement:
+        return self.type == "null"
 
     def unknown(self) -> ColumnElement:
         """Absent, or null: what makes most operators UNKNOWN (§4.2)."""
-        return or_(self.type.is_(None), self.type == "null") if self.can_be_absent else self.type == "null"
+        return or_(self.missing(), self.is_null()) if self.can_be_absent else self.is_null()
 
     def is_class(self, klass: str) -> ColumnElement:
         return self.type.in_(_JSON_TYPES[klass])
 
-    path_text = "$"
+    def is_bool(self, value: bool) -> ColumnElement:
+        return self.type == ("true" if value else "false")
 
-    def elements(self):
-        """``json_each`` over this value, which must be an array."""
-        args = (self.source, self.path) if self.path is not None else (self.source,)
-        return func.json_each(*args).table_valued("value", "type").alias()
+    def equals(self, operand: str | int | float) -> ColumnElement:
+        """Equal to a string or number, given that the value is of the operand's class."""
+        return self.value == literal(operand)
 
-    def child(self, segment: str | int) -> _Json:
-        """The member or element ``segment`` of this value, read from the same JSON."""
-        return _at(self.source, self.path_text + _segment(segment, str(segment)))
+    def ordered(self, op: str, operand: str | int | float) -> ColumnElement:
+        """SQLite compares text byte by byte in UTF-8, which is Unicode code point order."""
+        return getattr(self.value, _ORDER[op])(literal(operand))
+
+    def text(self) -> ColumnElement:
+        return self.value
+
+    def at(self, segments: list[str | int], label: str) -> _SqliteJson:
+        """The value at ``segments`` below this one."""
+        path_text = self.path_text + "".join(_segment(s, label) for s in segments)
+        path = bindparam(None, path_text, type_=String, unique=True)
+        return _SqliteJson(func.json_type(self.source, path), func.json_extract(self.source, path), self.source, path, path_text)
+
+    def _args(self) -> tuple:
+        return (self.source, self.path) if self.path is not None else (self.source,)
+
+    def each(self) -> tuple[Any, _SqliteJson]:
+        """``json_each`` over this value, which must be an array, and its element."""
+        table = func.json_each(*self._args()).table_valued("value", "type").alias()
+        return table, _SqliteJson(table.c.type, table.c.value, table.c.value, can_be_absent=False)
 
     def length(self) -> ColumnElement:
-        args = (self.source, self.path) if self.path is not None else (self.source,)
-        return func.json_array_length(*args)
+        return func.json_array_length(*self._args())
 
-    def member_count(self) -> ColumnElement:
-        args = (self.source, self.path) if self.path is not None else (self.source,)
-        return select(func.count()).select_from(func.json_each(*args).table_valued("key").alias()).scalar_subquery()
+    def structural(self, operand: Any) -> ColumnElement:
+        """§5.1: structural equality with a value present at the top. Object members compare
+        irrespective of order, arrays element by element, numbers by value, and a null nested
+        inside is a value like any other. The operand is a literal, so its shape is unrolled into
+        SQL; every scalar in it is still a bound parameter. NULL here means a member is missing,
+        and the caller reads it as FALSE."""
+        klass = _class_of(operand)
+        if klass == "null":
+            return self.is_null()
+        if klass == "boolean":
+            return self.is_bool(operand)
+        if klass in ("number", "string"):
+            return and_(self.is_class(klass), self.equals(operand))
+        if klass == "array":
+            members = [self.at([i], "").structural(m) for i, m in enumerate(operand)]
+            return and_(self.type == "array", self.length() == len(operand), *members)
+        members = [self.at([k], k).structural(v) for k, v in operand.items()]
+        count = select(func.count()).select_from(func.json_each(*self._args()).table_valued("key").alias()).scalar_subquery()
+        return and_(self.type == "object", count == len(operand), *members)
 
 
 def _segment(s: str | int, label: str) -> str:
@@ -223,21 +280,75 @@ def _segment(s: str | int, label: str) -> str:
     return f'."{s}"'
 
 
-def _at(source: ColumnElement, path_text: str) -> _Json:
-    path = bindparam(None, path_text, type_=String, unique=True)
-    acc = _Json(func.json_type(source, path), func.json_extract(source, path), source, path)
-    acc.path_text = path_text
-    return acc
+_EMPTY_PATH = literal_column("'{}'::text[]")
 
 
-def _document(source: ColumnElement, segments: list[str | int], label: str) -> _Json:
-    return _at(source, "$" + "".join(_segment(s, label) for s in segments))
+def _jsonb(value: Any) -> ColumnElement:
+    return bindparam(None, value, type_=JSONB, unique=True)
 
 
-class _Element(_Json):
-    """One element of an array, inside a quantifier. It exists, so only null makes it UNKNOWN."""
+class _PgJson:
+    """A ``jsonb`` value: a document path, or an element. SQL NULL is a missing member; JSON null
+    is the jsonb value ``null``."""
 
-    can_be_absent = False
+    def __init__(self, expr: ColumnElement, can_be_absent: bool = True) -> None:
+        self.expr = expr
+        self.type = func.jsonb_typeof(expr)
+        self.can_be_absent = can_be_absent
+
+    def missing(self) -> ColumnElement:
+        return self.expr.is_(None)
+
+    def is_null(self) -> ColumnElement:
+        return self.type == "null"
+
+    def unknown(self) -> ColumnElement:
+        return or_(self.missing(), self.is_null()) if self.can_be_absent else self.is_null()
+
+    def is_class(self, klass: str) -> ColumnElement:
+        return self.type == klass  # jsonb_typeof's names are §4.3's classes
+
+    def is_bool(self, value: bool) -> ColumnElement:
+        return self.expr == _jsonb(value)
+
+    def equals(self, operand: Any) -> ColumnElement:
+        return self.expr == _jsonb(operand)
+
+    def ordered(self, op: str, operand: str | int | float) -> ColumnElement:
+        """Numbers as jsonb, which orders them numerically. Strings as text under the "C"
+        collation: jsonb and text otherwise order by the database's collation, and §5.2 asks for
+        code point order, which is UTF-8 byte order."""
+        if isinstance(operand, str):
+            return getattr(self.text().collate("C"), _ORDER[op])(literal(operand, String))
+        return getattr(self.expr, _ORDER[op])(_jsonb(operand))
+
+    def text(self) -> ColumnElement:
+        """A string value as text, without its quotes."""
+        return self.expr.op("#>>", return_type=Text)(_EMPTY_PATH)
+
+    def at(self, segments: list[str | int], label: str) -> _PgJson:
+        """``->`` per segment: a key as text, which only an object answers, and an index as an
+        integer, which only an array answers. ``#>`` would let a key "0" index an array."""
+        expr = self.expr
+        for s in segments:
+            key = bindparam(None, s, type_=Integer if isinstance(s, int) else Text, unique=True)
+            expr = expr.op("->", return_type=JSONB)(key)
+        return _PgJson(expr)
+
+    # Both raise on anything but an array. The compiler only reaches them inside a CASE whose
+    # condition is that the value is one, and PostgreSQL evaluates a CASE branch only when it is
+    # taken (the exception, constant folding, cannot apply to a value read from a row).
+
+    def each(self) -> tuple[Any, _PgJson]:
+        table = func.jsonb_array_elements(self.expr).table_valued("value").render_derived().alias()
+        return table, _PgJson(table.c.value, can_be_absent=False)
+
+    def length(self) -> ColumnElement:
+        return func.jsonb_array_length(self.expr)
+
+    def structural(self, operand: Any) -> ColumnElement:
+        """§5.1 is jsonb equality: members irrespective of order, numbers by value."""
+        return self.equals(operand)
 
 
 class _Typed:
@@ -260,6 +371,14 @@ class _Compiler:
         if unknown:
             raise ValueError(f"this compiler does not implement {', '.join(sorted(unknown))}")
         self.operators = set().union(*(PROFILES[p] for p in profiles))
+        self.pg = binding.dialect == "postgresql"
+        self.root: _SqliteJson | _PgJson | None = None
+        if binding.document is not None:
+            if self.pg:
+                document = binding.document if isinstance(binding.document.type, JSONB) else cast(binding.document, JSONB)
+                self.root = _PgJson(document)
+            else:
+                self.root = _SqliteJson(None, None, binding.document)
 
     def at(self, path: tuple) -> str:
         return self.prefix + "".join(f"/{escape(p)}" for p in path)
@@ -270,7 +389,7 @@ class _Compiler:
 
     # -- filters --------------------------------------------------------------------------------
 
-    def filter(self, node: Mapping[str, Any], path: tuple = (), scope: tuple[list, _Json] | None = None) -> ColumnElement:
+    def filter(self, node: Mapping[str, Any], path: tuple = (), scope: tuple[list, _SqliteJson | _PgJson] | None = None) -> ColumnElement:
         """A filter over the record, or, with ``scope``, over one element of an array (§5.9)."""
         parts = []
         for key, member in node.items():
@@ -294,15 +413,15 @@ class _Compiler:
         if not self.binding.allows([*outer, *segments]):
             raise Problem("unknown-field", f'"{key}" is not a queryable path.', self.at(path), queryableFields=sorted(self.binding.fields))
         if scope:
-            acc = _document(scope[1].value, segments, key)  # §3.4: paths resolve against the element
+            acc = scope[1].at(segments, key)  # §3.4: paths resolve against the element
             acc.segments = segments
             return acc
         if key in self.binding.columns:
             column = self.binding.columns[key]
             return _Typed(column, _column_class(column))
-        if self.binding.document is None:
+        if self.root is None:
             raise Problem("unknown-field", f'"{key}" is not stored anywhere this endpoint can read.', self.at(path))
-        acc = _document(self.binding.document, segments, key)
+        acc = self.root.at(segments, key)
         acc.segments = segments
         return acc
 
@@ -334,14 +453,14 @@ class _Compiler:
         if op in _ORDER:
             return self.order(acc, op, operand, path)
         if op == "$exists":
-            if not isinstance(acc, _Json) or not acc.can_be_absent:
+            if isinstance(acc, _Typed) or not acc.can_be_absent:
                 raise Problem("unsupported-operator", "$exists cannot be answered here: absent and null are stored alike.", self.at(path))
-            return acc.type.is_not(None) if operand else acc.type.is_(None)
+            return not_(acc.missing()) if operand else acc.missing()
         if op == "$isNull":
             if isinstance(acc, _Typed):
                 return acc.value.is_(None) if operand else acc.value.is_not(None)
-            is_null = acc.type == "null" if operand else acc.type != "null"
-            return case((acc.type.is_(None), null()), else_=is_null) if acc.can_be_absent else is_null
+            is_null = acc.is_null() if operand else not_(acc.is_null())
+            return case((acc.missing(), null()), else_=is_null) if acc.can_be_absent else is_null
         if op == "$not":
             return not_(self.constraint(acc, operand, path, scope))  # §5.13
         if op in ("$like", "$nlike", "$ilike", "$nilike"):
@@ -370,44 +489,25 @@ class _Compiler:
             self.check_class(acc, klass, path)
             return acc.value == literal(operand)
         if klass == "null":
-            return case((acc.type.is_(None), null()), else_=acc.type == "null") if acc.can_be_absent else acc.type == "null"
+            return case((acc.missing(), null()), else_=acc.is_null()) if acc.can_be_absent else acc.is_null()
         if klass in ("array", "object"):
-            compared = func.coalesce(self.structural(acc, operand, path), false())
+            compared = func.coalesce(acc.structural(operand), false())
         elif klass == "boolean":
-            compared = acc.type == ("true" if operand else "false")
+            compared = acc.is_bool(operand)
         else:
-            compared = case((acc.is_class(klass), acc.value == literal(operand)), else_=false())
+            compared = case((acc.is_class(klass), acc.equals(operand)), else_=false())
         return case((acc.unknown(), null()), else_=compared)
 
-    def structural(self, acc: _Json, operand: Any, path: tuple) -> ColumnElement:
-        """§5.1: structural equality with a value present at the top. Object members compare
-        irrespective of order, arrays element by element, numbers by value, and a null nested
-        inside is a value like any other. The operand is a literal, so its shape is unrolled into
-        SQL; every scalar in it is still a bound parameter. NULL here means a member is missing,
-        and the caller reads it as FALSE."""
-        klass = _class_of(operand)
-        if klass == "null":
-            return acc.type == "null"
-        if klass == "boolean":
-            return acc.type == ("true" if operand else "false")
-        if klass in ("number", "string"):
-            return and_(acc.is_class(klass), acc.value == literal(operand))
-        if klass == "array":
-            members = [self.structural(acc.child(i), m, path) for i, m in enumerate(operand)]
-            return and_(acc.type == "array", acc.length() == len(operand), *members)
-        members = [self.structural(acc.child(k), v, path) for k, v in operand.items()]
-        return and_(acc.type == "object", acc.member_count() == len(operand), *members)
-
     def order(self, acc, op: str, operand: Any, path: tuple) -> ColumnElement:
-        """§5.2: two numbers or two strings, otherwise UNKNOWN. SQLite compares text byte by byte
-        in UTF-8, which is Unicode code point order."""
+        """§5.2: two numbers or two strings, otherwise UNKNOWN. Strings by code point."""
         klass = _class_of(operand)
         if klass not in ("number", "string"):
             return null()
         if isinstance(acc, _Typed):
             self.check_class(acc, klass, path)
-            return getattr(acc.value, _ORDER[op])(literal(operand))
-        return case((acc.is_class(klass), getattr(acc.value, _ORDER[op])(literal(operand))), else_=null())
+            value = acc.value.collate("C") if self.pg and klass == "string" else acc.value
+            return getattr(value, _ORDER[op])(literal(operand))
+        return case((acc.is_class(klass), acc.ordered(op, operand)), else_=null())
 
     def check_class(self, acc: _Typed, klass: str, path: tuple) -> None:
         # §4.3: an operand a typed column could never hold is rejected at the boundary.
@@ -420,12 +520,18 @@ class _Compiler:
         """A string operator: UNKNOWN for any other type, null and absent included (§4.3)."""
         if isinstance(acc, _Typed):
             return test(acc.value) if acc.typed == "string" else null()
-        return case((acc.is_class("string"), test(acc.value)), else_=null())
+        return case((acc.is_class("string"), test(acc.text())), else_=null())
 
     def like(self, acc, op: str, pattern: str) -> ColumnElement:
         fold = op in ("$ilike", "$nilike")
-        glob = literal(_glob(pattern, fold))
-        matched = self.on_string(acc, lambda v: (func.lower(v) if fold else v).op("GLOB")(glob))
+        if self.pg:
+            # PostgreSQL's LIKE is case-sensitive, and its default escape character is §5.5's `\`.
+            # ILIKE folds case as the database's LC_CTYPE does.
+            p = literal(pattern, String)
+            matched = self.on_string(acc, lambda v: v.ilike(p, escape="\\") if fold else v.like(p, escape="\\"))
+        else:
+            glob = literal(_glob(pattern, fold))
+            matched = self.on_string(acc, lambda v: (func.lower(v) if fold else v).op("GLOB")(glob))
         return matched if op in ("$like", "$ilike") else not_(matched)
 
     def substring(self, acc, op: str, text: str) -> ColumnElement:
@@ -433,21 +539,21 @@ class _Compiler:
         any string."""
         if text == "":
             return self.on_string(acc, lambda v: true())
-        p = literal(text)
+        p = literal(text, String)
+        find = func.strpos if self.pg else func.instr
         tests = {
-            "$startsWith": lambda v: func.instr(v, p) == 1,
-            "$endsWith": lambda v: func.substr(v, func.length(v) - func.length(p) + 1) == p,
-            "$contains": lambda v: func.instr(v, p) > 0,
+            "$startsWith": lambda v: find(v, p) == 1,
+            "$endsWith": (lambda v: func.right(v, func.length(p)) == p) if self.pg else (lambda v: func.substr(v, func.length(v) - func.length(p) + 1) == p),
+            "$contains": lambda v: find(v, p) > 0,
         }
         return self.on_string(acc, tests[op])
 
     # -- collections (§5.8, §5.9) ---------------------------------------------------------------
 
     def collection(self, acc, op: str, operand: Any, path: tuple, scope) -> ColumnElement:
-        if not isinstance(acc, _Json):
+        if isinstance(acc, _Typed):
             return null()  # a typed column never holds an array
-        each = acc.elements()
-        element = _Element(each.c.type, each.c.value, each.c.value)
+        each, element = acc.each()
         if op == "$size":
             body = self.constraint(_Typed(acc.length(), "number"), operand, path)
         elif op == "$hasAll":
@@ -467,9 +573,8 @@ class _Compiler:
                 body = not_(exists(select(literal(1)).select_from(each).where(satisfied == false())))
         return case((acc.is_class("array"), body), else_=null())
 
-    def has(self, acc: _Json, member: Any, path: tuple) -> ColumnElement:
-        each = acc.elements()
-        element = _Element(each.c.type, each.c.value, each.c.value)
+    def has(self, acc: _SqliteJson | _PgJson, member: Any, path: tuple) -> ColumnElement:
+        each, element = acc.each()
         return exists(select(literal(1)).select_from(each).where(func.coalesce(self.eq(element, member, path), false()) == true()))
 
 
@@ -504,4 +609,4 @@ def compile_filter(
     return _Compiler(binding, profiles, pointer_prefix).filter(filter)
 
 
-__all__ = ["Binding", "IMPLEMENTED", "PROFILES", "compile_filter", "parse_path"]
+__all__ = ["Binding", "DIALECTS", "IMPLEMENTED", "PROFILES", "compile_filter", "parse_path"]

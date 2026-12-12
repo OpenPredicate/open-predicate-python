@@ -7,9 +7,10 @@ OpenPredicate is a JSON filter language for search APIs and MCP tools, described
 and a [specification](https://openpredicate.tech/spec/). This package implements grammar `0.4.0`.
 
 **Status: 0.1.0, the first release** (`pip install openpredicate`). It validates filters in every
-profile, and compiles `core`, `strings`, `ranges` and `collections` to SQLite. The specification
-is the authority: where this package and SPEC.md disagree, SPEC.md is right, and the disagreement
-is a bug here. Report it as an issue in this repository, and as a `spec ambiguity` in
+profile, and compiles `core`, `strings`, `ranges` and `collections` to SQLite, and on `main` (not
+yet released) to PostgreSQL. The specification is the authority: where this package and SPEC.md
+disagree, SPEC.md is right, and the disagreement is a bug here. Report it as an issue in this
+repository, and as a `spec ambiguity` in
 [OpenPredicate/open-predicate](https://github.com/OpenPredicate/open-predicate/issues) if the prose
 is what is unclear.
 
@@ -25,6 +26,7 @@ binding = Binding(
     fields=["name", "status", "microchip", "tags", "shelter.*"],  # what a filter may name
     document=pets.c.doc,                                          # a JSON column holding each record
     columns={"status": pets.c.status},                            # paths promoted to typed columns
+    dialect=engine.dialect.name,                                  # "sqlite" or "postgresql"
 )
 
 try:
@@ -43,6 +45,21 @@ except Problem as problem:
   `npx @open-predicate/open-predicate <resource.schema.json> --out <resource>.filter.json`.
 - **`compile_filter`** returns an SQLAlchemy Core WHERE clause. Every operand and every JSON path
   is a bound parameter. `Binding.fields` is required: a path outside it is `unknown-field`.
+
+## Backends
+
+| | SQLite | PostgreSQL |
+| --- | --- | --- |
+| Install | `pip install openpredicate` | `pip install 'openpredicate[postgresql]'` (psycopg 3) |
+| `Binding.dialect` | `"sqlite"`, the default | `"postgresql"` |
+| `Binding.document` | a JSON column, read with JSON1 | a `jsonb` column (a `json` one is cast) |
+| Tested against | the SQLite Python ships | PostgreSQL 15 and 18 |
+| String order (§5.2) | byte order, which is code point order | `COLLATE "C"`, whatever the database's collation |
+| `$ilike` folding (§5.5) | ASCII letters only | `ILIKE`, folding as the database's `LC_CTYPE` does |
+
+Both run every vector of the four profiles, under a document binding and a hybrid of document and
+typed columns, and pass the specification's runner. §5.5 leaves `$ilike`'s collation to the server
+and asks it to say which one it uses: the last row is what to say.
 
 **What it implements:** `core`, `strings`, `ranges` and `collections`, the profiles the generator
 offers by default, over SQLite: documents in a JSON column, and typed columns. Every vector of the
@@ -90,7 +107,14 @@ git clone https://github.com/OpenPredicate/open-predicate ../open-predicate   # 
 
 The tests run every conformance vector through SQLite, under a document-only binding and a hybrid
 of document and typed columns, and drive the specification's own conformance runner against the
-package over HTTP (`tests/conformance_server.py`). They read the vectors from a checkout of
+package over HTTP (`tests/conformance_server.py`). To run them on PostgreSQL as well:
+
+```bash
+.venv/bin/pip install -e '.[dev,postgresql]'
+docker run -d --name op-pg -e POSTGRES_PASSWORD=op -e POSTGRES_DB=op -p 5432:5432 postgres:18
+OPENPREDICATE_POSTGRES_URL=postgresql+psycopg://postgres:op@localhost:5432/op .venv/bin/pytest
+```
+ They read the vectors from a checkout of
 [OpenPredicate/open-predicate](https://github.com/OpenPredicate/open-predicate), at
 `$OPENPREDICATE_SPEC` or `../open-predicate`.
 

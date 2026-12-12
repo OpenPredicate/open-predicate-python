@@ -30,6 +30,7 @@ dev = ["pytest>=8"]
 # The FastMCP example. fastmcp needs Python 3.11; on 3.10 the extra installs nothing, and the
 # example's tests skip.
 mcp = ["fastmcp>=4.2; python_version >= '3.11'"]
+postgresql = ["psycopg[binary]>=3.1"]
 
 [project.urls]
 Homepage = "https://openpredicate.tech"
