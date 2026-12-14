@@ -4,7 +4,7 @@
 SQLAlchemy Core with every operand bound as a parameter.
 
 OpenPredicate is a JSON filter language for search APIs and MCP tools, described by one JSON Schema
-and a [specification](https://openpredicate.tech/spec/). This package implements grammar `0.4.0`.
+and a [specification](https://openpredicate.tech/spec/). This package implements grammar `0.8.0` on `main`. Its releases so far implement `0.4.0`, which accepts the same filters.
 
 **Status: 0.2.0** (`pip install openpredicate`). It validates filters in every profile, and
 compiles `core`, `strings`, `ranges` and `collections` to SQLite and PostgreSQL. The specification
