@@ -61,3 +61,12 @@ def test_a_rejection_says_what_would_have_been_accepted():
     assert pets.validate({"status": "Available"}).extra["accepted"] == ["available", "pending", "sold"]
     with pytest.raises(Problem):
         pets.check({"colour": "red"})
+
+
+def test_inside_a_quantifier_the_queryable_fields_are_the_elements_members():
+    # §3.5, §8: an element's members are exposed one by one, and named there as they are written.
+    problem = pets.validate({"vaccinations": {"$some": {"$and": [{"vacine": "rabies"}]}}})
+    assert problem.condition == "unknown-field"
+    assert problem.pointer == "/filter/vaccinations/$some/$and/0/vacine"
+    assert problem.extra["queryableFields"] == ["vaccine", "administeredAt", "boosterDue"]
+    assert "vaccinations.vaccine" not in pets.validate({"colour": "red"}).extra["queryableFields"]
