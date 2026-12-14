@@ -183,7 +183,10 @@ class Validator:
             if name.startswith("$") and not name.startswith("$$"):
                 offered = f" This endpoint offers {', '.join(self._profiles)}." if self._profiles else ""
                 raise Problem("unsupported-operator", f"{name} is not available on this field.{offered}", where)
-            raise Problem("unknown-field", f'"{name}" is not a queryable path.', where, queryableFields=self._fields)
+            # The filter level that refused it lists what may be named there: the record's paths, or,
+            # inside a quantifier, the members of that array's elements as written there (§3.5, §8).
+            here = [k for k in (rejected.schema.get("properties") or {}) if not k.startswith("$")]
+            raise Problem("unknown-field", f'"{name}" is not a queryable path.', where, queryableFields=here or self._fields)
         deepest = max(errors, key=lambda e: len(e.absolute_path))
         path = deepest.absolute_path
         here = [e for e in errors if e.absolute_path == path]

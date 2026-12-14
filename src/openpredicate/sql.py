@@ -441,6 +441,14 @@ class _Compiler:
                 parts.append(self.constraint(self.accessor(key, here, scope), member, here, scope))
         return and_(*parts) if len(parts) != 1 else parts[0]
 
+    def queryable_at(self, outer: list) -> list[str]:
+        """The paths exposed where an unknown one was written (§8): the allowlist, or, inside a
+        quantifier, the members of that array's elements as they are written there (§3.5)."""
+        if not outer:
+            return sorted(self.binding.fields)
+        prefix = _key_form(outer) + "."
+        return sorted(f[len(prefix):] for f in self.binding.fields if f.startswith(prefix) and f != prefix + "*")
+
     def accessor(self, key: str, path: tuple, scope):
         try:
             segments = parse_path(key)
@@ -448,7 +456,7 @@ class _Compiler:
             raise Problem("malformed-query", f"{malformed}.", self.at(path)) from None
         outer = scope[0] if scope else []
         if not self.binding.allows([*outer, *segments]):
-            raise Problem("unknown-field", f'"{key}" is not a queryable path.', self.at(path), queryableFields=sorted(self.binding.fields))
+            raise Problem("unknown-field", f'"{key}" is not a queryable path.', self.at(path), queryableFields=self.queryable_at(outer))
         if scope:
             acc = scope[1].at(segments, key)  # §3.4: paths resolve against the element
             acc.segments = segments

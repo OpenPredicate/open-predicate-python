@@ -366,3 +366,17 @@ def test_scalars_inside_an_operand_are_bound():
     clause = compile_filter({"meta": {"$eq": {"k": "'; DROP TABLE pets; --"}}}, Binding(fields=["meta"], document=pets.c.doc))
     compiled = select(pets.c.id).where(clause).compile(dialect=sqlite.dialect())
     assert "DROP" not in str(compiled)
+
+
+def test_an_elements_members_are_exposed_one_by_one():
+    # §3.5: exposing vaccinations exposes the array, not the members of its elements.
+    binding = Binding(fields=["vaccinations", "vaccinations.vaccine", "name"], document=pets.c.doc)
+    compile_filter({"vaccinations": {"$some": {"vaccine": "rabies"}}}, binding)
+    with pytest.raises(Problem) as raised:
+        compile_filter({"vaccinations": {"$every": {"boosterDue": {"$exists": True}}}}, binding)
+    assert raised.value.condition == "unknown-field"
+    assert raised.value.pointer == "/filter/vaccinations/$every/boosterDue"
+    assert raised.value.extra["queryableFields"] == ["vaccine"]
+    with pytest.raises(Problem) as raised:
+        compile_filter({"colour": "red"}, binding)
+    assert raised.value.extra["queryableFields"] == ["name", "vaccinations", "vaccinations.vaccine"]
