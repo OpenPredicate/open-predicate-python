@@ -60,6 +60,24 @@ def test_a_rejection_is_an_is_error_result_naming_its_condition(filter, conditio
     assert (problem["type"].rsplit("/", 1)[1], problem["pointer"]) == (condition, pointer)
 
 
+def test_the_tool_names_its_capability_document_and_the_server_serves_it():
+    # SPEC.md §2.2: a tool has no collection URL, so the document is a resource the tool names.
+    async def go():
+        async with Client(server.mcp) as client:
+            [tool] = await client.list_tools()
+            uri = (tool.meta or {}).get("tech.openpredicate/capabilities")
+            listed = await client.list_resources()
+            contents = await client.read_resource(uri) if uri else []
+            return uri, listed, contents
+
+    uri, listed, contents = asyncio.run(go())
+    assert uri, "search_pets does not name its capability document in _meta"
+    assert any(str(r.uri) == uri and r.mime_type == "application/json" for r in listed)
+    [content] = contents
+    assert content.mime_type == "application/json"
+    assert json.loads(content.text) == spec_json("examples", "pet.capabilities.json")
+
+
 def test_internal_notes_are_never_returned():
     pets = call({"name": {"$startsWith": ""}}, limit=50).structured_content["data"]
     assert len(pets) == len(server.RECORDS)
