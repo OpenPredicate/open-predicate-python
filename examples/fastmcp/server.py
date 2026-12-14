@@ -19,6 +19,10 @@ implementation goes wrong:
 3. **Validation is the server's, not the client's.** FastMCP checks the arguments against the
    function's signature (``filter: dict``), which accepts any object, so the tool runs the
    two-stage validation itself before compiling.
+
+The capability document, which SPEC.md §2.2 requires, is an MCP resource here, because a tool
+call has no collection URL to append ``/capabilities`` to. The tool names the resource's URI in
+its ``_meta``, under ``tech.openpredicate/capabilities``.
 """
 
 from __future__ import annotations
@@ -88,7 +92,16 @@ DESCRIPTION = (
     "A rejected filter returns the problem, with a JSON Pointer at the clause to fix."
 )
 
-tool = Tool.from_function(search_pets, name="search_pets", description=DESCRIPTION)
+# SPEC.md §2.2: the capability document, as a resource the tool names.
+CAPABILITIES_URI = "openpredicate://pets/capabilities"
+CAPABILITIES_TEXT = (HERE / "pet.capabilities.json").read_text("utf-8")
+
+tool = Tool.from_function(
+    search_pets,
+    name="search_pets",
+    description=DESCRIPTION,
+    meta={"tech.openpredicate/capabilities": CAPABILITIES_URI},
+)
 tool = tool.model_copy(
     update={
         "parameters": {
@@ -105,6 +118,17 @@ tool = tool.model_copy(
 
 mcp = FastMCP("openpredicate-pets")
 mcp.add_tool(tool)
+
+
+@mcp.resource(
+    CAPABILITIES_URI,
+    name="pets-capabilities",
+    title="What a pet filter may say",
+    description="The OpenPredicate capability document for search_pets: profiles, queryable paths with their operators and value domains, and limits.",
+    mime_type="application/json",
+)
+def capabilities() -> str:
+    return CAPABILITIES_TEXT
 
 if __name__ == "__main__":
     mcp.run()
