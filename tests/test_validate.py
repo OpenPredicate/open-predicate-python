@@ -70,3 +70,13 @@ def test_inside_a_quantifier_the_queryable_fields_are_the_elements_members():
     assert problem.pointer == "/filter/vaccinations/$some/$and/0/vacine"
     assert problem.extra["queryableFields"] == ["vaccine", "administeredAt", "boosterDue"]
     assert "vaccinations.vaccine" not in pets.validate({"colour": "red"}).extra["queryableFields"]
+
+
+def test_a_constraint_is_reported_in_the_form_its_type_selects():
+    # SPEC §4.7: an object is a constraint object, anything else is the shorthand's scalar.
+    as_object = grammar_only.validate({"address": {"city": "Athens"}})
+    assert (as_object.condition, as_object.pointer) == ("malformed-query", "/filter/address/city")
+    assert "operator" in as_object.detail
+    as_scalar = grammar_only.validate({"tags": ["a", "b"]})
+    assert (as_scalar.condition, as_scalar.pointer) == ("malformed-query", "/filter/tags")
+    assert "'string', 'number', 'boolean', 'null'" in as_scalar.detail

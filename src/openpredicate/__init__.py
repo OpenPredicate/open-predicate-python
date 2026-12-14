@@ -12,7 +12,7 @@ the disagreement is a bug here.
 from importlib import resources as _resources
 import json as _json
 
-GRAMMAR_VERSION = "0.4.0"
+GRAMMAR_VERSION = "0.8.0"
 """The grammar version this release implements: the version in the schema's ``$id``."""
 
 
