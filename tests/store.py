@@ -46,7 +46,7 @@ def key_paths(node: Any, prefix: str = "") -> set[str]:
     out: set[str] = set()
     if isinstance(node, dict):
         for key, value in node.items():
-            escaped = key.replace(".", "\\.")
+            escaped = "".join("\\" + c if c in ".[]\\" else c for c in key)
             escaped = "$" + escaped if escaped.startswith("$") else escaped
             path = f"{prefix}.{escaped}" if prefix else escaped
             out |= {path} | key_paths(value, path)
