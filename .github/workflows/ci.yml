@@ -17,9 +17,22 @@ jobs:
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v5
+      # The vectors, fixtures and runner are the specification's: from a branch of the same name
+      # when there is one, so a change to both repositories is tested together, and main otherwise.
+      - name: Which specification branch
+        id: spec
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if git ls-remote --exit-code --heads https://github.com/OpenPredicate/open-predicate.git "$BRANCH" >/dev/null; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v5
         with:
           repository: OpenPredicate/open-predicate
+          ref: ${{ steps.spec.outputs.ref }}
           path: spec
       - uses: actions/setup-python@v6
         with:
@@ -54,9 +67,22 @@ jobs:
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v5
+      # The vectors, fixtures and runner are the specification's: from a branch of the same name
+      # when there is one, so a change to both repositories is tested together, and main otherwise.
+      - name: Which specification branch
+        id: spec
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if git ls-remote --exit-code --heads https://github.com/OpenPredicate/open-predicate.git "$BRANCH" >/dev/null; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v5
         with:
           repository: OpenPredicate/open-predicate
+          ref: ${{ steps.spec.outputs.ref }}
           path: spec
       - uses: actions/setup-python@v6
         with:
