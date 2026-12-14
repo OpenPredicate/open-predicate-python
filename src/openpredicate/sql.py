@@ -19,7 +19,10 @@ column with ``->``, ``jsonb_typeof`` and ``jsonb_array_elements``, and equality 
 which is already structural. Operands and JSON paths are always bound parameters (§7); a path not
 in ``fields`` is ``unknown-field``.
 
-Run ``validate.Validator`` first. This module assumes a filter the grammar accepts.
+Run ``validate.Validator`` first: it checks the §7 limits and every operand's type. The compiler
+still refuses on its own whatever it would otherwise compile to a wrong answer: a path §3.2 does not
+produce or an operator the language does not have (``malformed-query``), and an operator outside
+its profiles, a ``$field`` or ``$literal`` included (``unsupported-operator``).
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
+from . import grammar
 from .problem import Problem, escape
 
 PROFILES = {
@@ -64,42 +68,69 @@ PROFILES = {
 IMPLEMENTED = ("core", "strings", "ranges", "collections")
 """The profiles this compiler implements in full (§2.1): those the generator offers by default."""
 
+_GRAMMAR = grammar()
+_LANGUAGE = set().union(*_GRAMMAR["x-profiles"].values())
+"""Every operator of the language, implemented here or not."""
+_ON_A_FIELD = set(_GRAMMAR["$defs"]["ConstraintObject"]["properties"])
+"""The operators a constraint object may hold: the language's, less the logical and reference ones."""
+_REFERENCES = tuple(_GRAMMAR["x-profiles"]["refs"])
+
 DIALECTS = ("sqlite", "postgresql")
 
 _ORDER = {"$gt": "__gt__", "$gte": "__ge__", "$lt": "__lt__", "$lte": "__le__"}
 _JSON_TYPES = {"string": ["text"], "number": ["integer", "real"], "boolean": ["true", "false"], "null": ["null"], "array": ["array"], "object": ["object"]}
 
 
+_ESCAPED = ".[]\\"
+"""The characters §3.2 escapes with a ``\\``, and the only ones a ``\\`` may precede."""
+
+
 def parse_path(path: str) -> list[str | int]:
-    """SPEC.md §3.2: keys split on ``.``, ``\\.`` a literal dot, a leading ``$$`` a literal ``$``,
-    and ``[n]`` an index."""
+    """SPEC.md §3.2: keys split on ``.``; ``\\.``, ``\\[``, ``\\]`` and ``\\\\`` stand for the
+    character escaped; a leading ``$$`` is a literal ``$``; ``[n]`` is an index. A string is a key
+    and an int an index. Raises ``ValueError`` for a string the grammar does not produce."""
+    if not path:
+        raise ValueError("a path cannot be empty")
+    if path.startswith("$") and not path.startswith("$$"):
+        raise ValueError(f'"{path}" begins with $, which is reserved for operators (§3.3)')
     segments: list[str | int] = []
-    key = ""
     i = 1 if path.startswith("$$") else 0
-    while i < len(path):
-        ch = path[i]
-        if ch == "\\" and path[i + 1 : i + 2] == ".":
-            key += "."
+    while True:
+        key = []
+        while i < len(path) and path[i] not in ".[]":
+            ch = path[i]
+            if ch == "\\":
+                escaped = path[i + 1 : i + 2]
+                if not escaped or escaped not in _ESCAPED:
+                    raise ValueError(f'"{path}": a \\ escapes only . [ ] or \\')
+                key.append(escaped)
+                i += 2
+                continue
+            if ch < " ":
+                raise ValueError(f'"{path}" has a control character, which a key cannot hold unescaped')
+            key.append(ch)
             i += 1
-        elif ch in ".[":
-            if key:
-                segments.append(key)
-            key = ""
-            if ch == "[":
-                end = path.index("]", i)
-                segments.append(int(path[i + 1 : end]))
-                i = end
-        else:
-            key += ch
+        if not key:
+            stop = path[i : i + 1]
+            raise ValueError(f'"{path}" has ' + ("an index without a key" if stop == "[" else "an unescaped ]" if stop == "]" else "an empty key"))
+        segments.append("".join(key))
+        while i < len(path) and path[i] == "[":
+            end = path.find("]", i)
+            digits = path[i + 1 : end] if end > i else ""
+            if not digits or not all("0" <= d <= "9" for d in digits):
+                raise ValueError(f'"{path}" has a malformed index')
+            segments.append(int(digits))
+            i = end + 1
+        if i == len(path):
+            return segments
+        if path[i] != ".":
+            raise ValueError(f'"{path}" has an unescaped ]' if path[i] == "]" else f'"{path}": an index is followed by . or [')
         i += 1
-    if key:
-        segments.append(key)
-    return segments
 
 
 def _key_form(segments: list[str | int]) -> str:
     """The allowlist form of a path: its keys, escaped and joined with ``.``; indexes dropped."""
-    keys = [s.replace(".", "\\.") for s in segments if isinstance(s, str)]
+    keys = ["".join("\\" + c if c in _ESCAPED else c for c in s) for s in segments if isinstance(s, str)]
     if keys and keys[0].startswith("$"):
         keys[0] = "$" + keys[0]
     return ".".join(keys)
@@ -277,7 +308,8 @@ def _segment(s: str | int, label: str) -> str:
         return f"[{s}]"
     if '"' in s:
         raise Problem("unknown-field", f"{label}: a key containing a double quote cannot be addressed here.", "")
-    return f'."{s}"'
+    # SQLite reads a backslash in a quoted label as an escape, as JSON does.
+    return '."' + s.replace("\\", "\\\\") + '"'
 
 
 _EMPTY_PATH = literal_column("'{}'::text[]")
@@ -384,6 +416,8 @@ class _Compiler:
         return self.prefix + "".join(f"/{escape(p)}" for p in path)
 
     def offered(self, op: str, path: tuple) -> None:
+        if op not in _LANGUAGE:
+            raise Problem("malformed-query", f"{op} is not an OpenPredicate operator.", self.at(path))
         if op not in self.operators:
             raise Problem("unsupported-operator", f"{op} is not offered here.", self.at(path))
 
@@ -408,7 +442,10 @@ class _Compiler:
         return and_(*parts) if len(parts) != 1 else parts[0]
 
     def accessor(self, key: str, path: tuple, scope):
-        segments = parse_path(key)
+        try:
+            segments = parse_path(key)
+        except ValueError as malformed:
+            raise Problem("malformed-query", f"{malformed}.", self.at(path)) from None
         outer = scope[0] if scope else []
         if not self.binding.allows([*outer, *segments]):
             raise Problem("unknown-field", f'"{key}" is not a queryable path.', self.at(path), queryableFields=sorted(self.binding.fields))
@@ -433,6 +470,8 @@ class _Compiler:
         parts = []
         for op, operand in node.items():
             here = (*path, op)
+            if op in _LANGUAGE and op not in _ON_A_FIELD:
+                raise Problem("malformed-query", f"{op} is not an operator on a field.", self.at(here))
             self.offered(op, here)
             if op != "$unknownAs":
                 parts.append(self.operator(acc, op, operand, here, scope))
@@ -469,6 +508,8 @@ class _Compiler:
             return self.substring(acc, op, operand)
         if op in ("$between", "$nbetween"):
             lo, hi = operand
+            self.plain(lo, (*path, 0))
+            self.plain(hi, (*path, 1))
             if _class_of(lo) != _class_of(hi):
                 return null()  # §5.3: mixed-type bounds are UNKNOWN
             inside = and_(self.order(acc, "$gte", lo, path), self.order(acc, "$lte", hi, path))
@@ -479,9 +520,22 @@ class _Compiler:
 
     # -- core -----------------------------------------------------------------------------------
 
+    def plain(self, operand: Any, path: tuple) -> None:
+        """An operand has to be a value. `refs` is not implemented (§5.11), so a `$field` or a
+        `$literal` is refused rather than compared as an object holding that member (§2.1); and
+        no other object operand may have a `$` member, which is reserved for those two."""
+        if not isinstance(operand, dict):
+            return
+        reserved = [k for k in operand if k.startswith("$")]
+        if len(operand) == 1 and reserved and reserved[0] in _REFERENCES:
+            self.offered(reserved[0], (*path, reserved[0]))
+        if reserved:
+            raise Problem("malformed-query", "An object operand's members cannot begin with $ unless it is a $field or a $literal.", self.at(path))
+
     def eq(self, acc, operand: Any, path: tuple) -> ColumnElement:
         """§5.1, §4.2, §4.3: absent is UNKNOWN; null is UNKNOWN unless the operand is null; a
         different type is FALSE."""
+        self.plain(operand, path)
         klass = _class_of(operand)
         if isinstance(acc, _Typed):
             if klass == "null":
@@ -500,6 +554,7 @@ class _Compiler:
 
     def order(self, acc, op: str, operand: Any, path: tuple) -> ColumnElement:
         """§5.2: two numbers or two strings, otherwise UNKNOWN. Strings by code point."""
+        self.plain(operand, path)
         klass = _class_of(operand)
         if klass not in ("number", "string"):
             return null()
@@ -517,9 +572,10 @@ class _Compiler:
     # -- strings (§5.5, §5.6) -------------------------------------------------------------------
 
     def on_string(self, acc, test) -> ColumnElement:
-        """A string operator: UNKNOWN for any other type, null and absent included (§4.3)."""
+        """A string operator: UNKNOWN for any other type, null and absent included (§4.3). A typed
+        column's NULL is guarded too: not every test is NULL for NULL, as an empty operand's is not."""
         if isinstance(acc, _Typed):
-            return test(acc.value) if acc.typed == "string" else null()
+            return case((acc.unknown(), null()), else_=test(acc.value)) if acc.typed == "string" else null()
         return case((acc.is_class("string"), test(acc.text())), else_=null())
 
     def like(self, acc, op: str, pattern: str) -> ColumnElement:
@@ -531,7 +587,7 @@ class _Compiler:
             matched = self.on_string(acc, lambda v: v.ilike(p, escape="\\") if fold else v.like(p, escape="\\"))
         else:
             glob = literal(_glob(pattern, fold))
-            matched = self.on_string(acc, lambda v: (func.lower(v) if fold else v).op("GLOB")(glob))
+            matched = self.on_string(acc, lambda v: (func.lower(v) if fold else v).op("GLOB", is_comparison=True)(glob))
         return matched if op in ("$like", "$ilike") else not_(matched)
 
     def substring(self, acc, op: str, text: str) -> ColumnElement:

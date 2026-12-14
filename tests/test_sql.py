@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
 
-from openpredicate import Problem
+from openpredicate import Problem, Validator
 from openpredicate.sql import Binding, compile_filter, parse_path
 
 from conftest import SPEC
@@ -67,6 +67,31 @@ def test_matches(filter, ids, backend):
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_a_typed_string_column_orders_by_code_point_too(backend):
     assert stores[backend].search({"status": {"$lt": "x"}}, "hybrid") == ["r3"]
+
+
+NULLABLE = [{"id": "n1", "status": "x"}, {"id": "n2", "status": ""}, {"id": "n3", "status": None}, {"id": "n4"}]
+nullable = {b: Store(NULLABLE, b) for b in BACKENDS}
+
+
+@pytest.mark.parametrize("op", ["$startsWith", "$endsWith", "$contains", "$like", "$ilike"])
+@pytest.mark.parametrize("operand", ["", "%", "x"])
+@pytest.mark.parametrize("binding", ["document", "hybrid"])
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_string_operator_is_unknown_for_null_even_with_an_empty_operand(op, operand, binding, backend):
+    # §4.3: defined on strings only, so null and absent are UNKNOWN. An empty operand is TRUE for
+    # every string (§5.6), and that has to stop at the NULL a typed column stores for both.
+    store = nullable[backend]
+    if op in ("$like", "$ilike"):
+        matches = {"": ["n2"], "%": ["n1", "n2"], "x": ["n1"]}[operand]
+    else:
+        matches = {"": ["n1", "n2"], "%": [], "x": ["n1"]}[operand]
+    assert store.search({"status": {op: operand}}, binding) == matches
+    negated = {"$like": "$nlike", "$ilike": "$nilike"}.get(op)
+    others = sorted({"n1", "n2"} - set(matches))
+    assert store.search({"status": {"$not": {op: operand}}}, binding) == others
+    if negated:
+        assert store.search({"status": {negated: operand}}, binding) == others
+    assert store.search({"status": {op: operand, "$unknownAs": True}}, binding) == sorted([*matches, "n3", "n4"])
 
 
 ESCAPES = [{"id": "e1", "s": "100%"}, {"id": "e2", "s": "1000"}, {"id": "e3", "s": "a_b"}, {"id": "e4", "s": "axb"}, {"id": "e5", "s": "back\\slash"}]
@@ -162,6 +187,135 @@ def test_paths():
     assert parse_path("vaccinations[0].vaccine") == ["vaccinations", 0, "vaccine"]
     assert parse_path("size\\.raw") == ["size.raw"]
     assert parse_path("$$rate") == ["$rate"]
+    assert parse_path("$$") == ["$"]
+    assert parse_path("a.$b") == ["a", "$b"]
+    assert parse_path("m[0][12]") == ["m", 0, 12]
+
+
+def test_every_escape_of_the_path_grammar():
+    # §3.2: a \ escapes . [ ] and \ itself, each standing for the literal character.
+    assert parse_path("l\\[0\\]") == ["l[0]"]
+    assert parse_path("back\\\\slash.x") == ["back\\slash", "x"]
+    assert parse_path("a\\]\\[\\.\\\\[3]") == ["a][.\\", 3]
+    assert parse_path("x.\\\\") == ["x", "\\"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "a\\",  # a trailing \
+        "a\\b",  # \ before a character it does not escape
+        "\\$a",
+        "a..b",
+        ".a",
+        "a.",
+        "[0]",
+        "a.[0]",
+        "a]",
+        "a[",
+        "a[]",
+        "a[x]",
+        "a[-1]",
+        "a[١]",  # an Arabic-Indic digit: the grammar's DIGIT is ASCII
+        "a[0]b",
+        "$a",
+        "a\tb",  # unescaped excludes the control characters
+    ],
+)
+def test_what_the_path_grammar_does_not_produce(path):
+    with pytest.raises(ValueError):
+        parse_path(path)
+
+
+def test_a_malformed_path_is_malformed_query():
+    # §8: unknown-field is for a path that is well-formed; one that is not is malformed.
+    binding = Binding(fields=["a\\b", "a"], document=pets.c.doc)
+    assert problem({"a\\b": 1}, binding) == ("malformed-query", "/filter/a\\b")
+    assert problem({"$or": [{"a": 1}, {"a[x]": 1}]}, binding) == ("malformed-query", "/filter/$or/1/a[x]")
+
+
+KEYS = [
+    {"id": "k1", "l[0]": 1, "back\\slash": {"x": 2}, "a.b": 3, "]": 4},
+    {"id": "k2", "l": [1], "back": {"slash": 2}, "a": {"b": 3}},
+]
+keys = {b: Store(KEYS, b) for b in BACKENDS}
+
+
+@pytest.mark.parametrize(
+    "filter,ids",
+    [
+        ({"l\\[0\\]": 1}, ["k1"]),
+        ({"l[0]": 1}, ["k2"]),
+        ({"back\\\\slash.x": 2}, ["k1"]),
+        ({"a\\.b": 3}, ["k1"]),
+        ({"a.b": 3}, ["k2"]),
+        ({"\\]": 4}, ["k1"]),
+    ],
+)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_escaped_keys_are_read(filter, ids, backend):
+    assert keys[backend].search(filter) == ids
+
+
+def test_an_escaped_key_is_allowed_by_its_escaped_name():
+    # §3.5: the allowlist names a key as a path does, escapes included.
+    binding = Binding(fields=["l\\[0\\]"], document=pets.c.doc)
+    compile_filter({"l\\[0\\]": 1}, binding)
+    assert problem({"l[0]": 1}, binding) == ("unknown-field", "/filter/l[0]")
+
+
+# -- §2.1, §5.11: refs is not implemented, so a reference is refused, not compared as data -------
+
+REFERENCES = [
+    ({"name": {"$eq": {"$field": "status"}}}, document, "/filter/name/$eq/$field"),
+    ({"name": {"$ne": {"$literal": {"a": 1}}}}, document, "/filter/name/$ne/$literal"),
+    ({"name": {"$in": ["x", {"$field": "status"}]}}, document, "/filter/name/$in/1/$field"),
+    ({"name": {"$nin": [{"$literal": "x"}]}}, document, "/filter/name/$nin/0/$literal"),
+    ({"name": {"$gt": {"$field": "status"}}}, document, "/filter/name/$gt/$field"),
+    ({"name": {"$between": [1, {"$field": "status"}]}}, document, "/filter/name/$between/1/$field"),
+    ({"name": {"$nbetween": [{"$field": "status"}, "z"]}}, document, "/filter/name/$nbetween/0/$field"),
+    ({"items": {"$hasAll": [{"$field": "name"}]}}, document, "/filter/items/$hasAll/0/$field"),
+    ({"items": {"$some": {"$eq": {"$field": "name"}}}}, document, "/filter/items/$some/$eq/$field"),
+    ({"items": {"$size": {"$gte": {"$field": "name"}}}}, document, "/filter/items/$size/$gte/$field"),
+    ({"status": {"$eq": {"$field": "name"}}}, typed, "/filter/status/$eq/$field"),
+    ({"status": {"$lt": {"$field": "name"}}}, typed, "/filter/status/$lt/$field"),
+]
+
+
+@pytest.mark.parametrize("filter,binding,where", REFERENCES)
+def test_a_reference_is_unsupported_operator(filter, binding, where):
+    assert problem(filter, binding) == ("unsupported-operator", where)
+
+
+def test_an_object_operand_with_another_dollar_member_is_malformed():
+    # §5.11, and the grammar's PlainValue: in an object operand, `$` is reserved for $field and $literal.
+    assert problem({"name": {"$eq": {"$fields": "status"}}}, document) == ("malformed-query", "/filter/name/$eq")
+    assert problem({"name": {"$eq": {"$field": "status", "x": 1}}}, document) == ("malformed-query", "/filter/name/$eq")
+    compile_filter({"name": {"$eq": [{"$field": "status"}]}}, document)  # inside an array, it is data
+
+
+# -- §3.3, §8: a misspelled operator is malformed-query, whichever component meets it ------------
+
+MISSPELLED = [
+    ({"name": {"$eqq": 1}}, "/filter/name/$eqq"),
+    ({"name": {"$gt": 1, "$startswith": "a"}}, "/filter/name/$startswith"),
+    ({"items": {"$some": {"$eqq": 1}}}, "/filter/items/$some/$eqq"),
+    ({"name": {"$not": {"$likee": "a"}}}, "/filter/name/$not/$likee"),
+    ({"name": {"$and": [{"name": 1}]}}, "/filter/name/$and"),  # a logical operator is not a field's
+    ({"name": {"$field": "status"}}, "/filter/name/$field"),  # nor is a reference
+]
+
+
+@pytest.mark.parametrize("filter,where", MISSPELLED)
+def test_a_misspelled_operator_is_malformed_query(filter, where):
+    assert problem(filter, document) == ("malformed-query", where)
+    assert Validator().validate(filter).condition == "malformed-query"  # as the validator has it
+
+
+def test_an_operator_of_the_language_not_offered_is_still_unsupported():
+    assert problem({"name": {"$regex": "^a"}}, document) == ("unsupported-operator", "/filter/name/$regex")
+    assert problem({"name": {"$type": "string"}}, document) == ("unsupported-operator", "/filter/name/$type")
 
 
 # -- §5.1 structural equality with array and object operands ------------------------------------
