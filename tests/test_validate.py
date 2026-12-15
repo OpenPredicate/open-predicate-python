@@ -64,7 +64,7 @@ def test_a_rejection_says_what_would_have_been_accepted():
 
 
 def test_inside_a_quantifier_the_queryable_fields_are_the_elements_members():
-    # §3.5, §8: an element's members are exposed one by one, and named there as they are written.
+    # §3.5, §8: an element's members come with the array, and are named there as they are written.
     problem = pets.validate({"vaccinations": {"$some": {"$and": [{"vacine": "rabies"}]}}})
     assert problem.condition == "unknown-field"
     assert problem.pointer == "/filter/vaccinations/$some/$and/0/vacine"
