@@ -520,6 +520,12 @@ class _Compiler:
             self.plain(hi, (*path, 1))
             if _class_of(lo) != _class_of(hi):
                 return null()  # §5.3: mixed-type bounds are UNKNOWN
+            if lo > hi:
+                # §5.3: an empty range is FALSE for every value, absent, null and mistyped
+                # included. The bound types are still checked against the field's.
+                self.order(acc, "$gte", lo, path)
+                self.order(acc, "$lte", hi, path)
+                return false() if op == "$between" else true()
             inside = and_(self.order(acc, "$gte", lo, path), self.order(acc, "$lte", hi, path))
             return inside if op == "$between" else not_(inside)
         if op in PROFILES["collections"]:
