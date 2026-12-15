@@ -20,7 +20,7 @@ implementation goes wrong:
    function's signature (``filter: dict``), which accepts any object, so the tool runs the
    two-stage validation itself before compiling.
 
-The capability document, which SPEC.md §2.2 requires, is an MCP resource here, because a tool
+The capability document, which SPEC.md §2.2 makes optional, is an MCP resource here, because a tool
 call has no collection URL to append ``/capabilities`` to. The tool names the resource's URI in
 its ``_meta``, under ``tech.openpredicate/capabilities``.
 """
