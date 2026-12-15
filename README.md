@@ -4,13 +4,13 @@
 SQLAlchemy Core with every operand bound as a parameter.
 
 OpenPredicate is a JSON filter language for search APIs and MCP tools, described by one JSON Schema
-and a [specification](https://openpredicate.tech/spec/). The released 0.2.0 ships grammar `v0.4.0`;
-`main`, and so the next release, ships `v0.8.0`. The two grammars accept the same filters, but the
-next release answers some of them as specification 0.8.0 does: an empty range (`$between` with its
-low bound above its high one) is FALSE for every record, absent and null included (§5.3), and
-exposing an array exposes its elements' members inside a quantifier (§3.5).
+and a [specification](https://openpredicate.tech/spec/). 0.3.0 ships grammar `v0.8.0`, for
+specification 0.8.0; 0.2.0 and earlier ship `v0.4.0`. The two grammars accept the same filters, but
+0.3.0 answers some of them as specification 0.8.0 does: an empty range (`$between` with its low
+bound above its high one) is FALSE for every record, absent and null included (§5.3), and exposing
+an array exposes its elements' members inside a quantifier (§3.5).
 
-**Status: 0.2.0** (`pip install openpredicate`). It validates filters in every profile, and
+**Status: 0.3.0** (`pip install openpredicate`). It validates filters in every profile, and
 compiles `core`, `strings`, `ranges` and `collections` to SQLite and PostgreSQL. The specification
 is the authority: where this package and SPEC.md disagree, SPEC.md is right, and the disagreement
 is a bug here. Report it as an issue in this repository, and as a `spec ambiguity` in
