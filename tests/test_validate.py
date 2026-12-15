@@ -80,3 +80,57 @@ def test_a_constraint_is_reported_in_the_form_its_type_selects():
     as_scalar = grammar_only.validate({"tags": ["a", "b"]})
     assert (as_scalar.condition, as_scalar.pointer) == ("malformed-query", "/filter/tags")
     assert "'string', 'number', 'boolean', 'null'" in as_scalar.detail
+
+
+def _nested(levels: int, inner):
+    for _ in range(levels):
+        inner = {"$some": inner}
+    return inner
+
+
+QUANTIFIED_PAST_THE_LIMITS = [
+    ("150 clauses inside a $some", {"vaccinations": {"$some": {"$or": [{"vaccine": "rabies"}] * 150}}}),
+    ("150 clauses inside an $every", {"vaccinations": {"$every": {"$and": [{"vaccine": "rabies"}] * 150}}}),
+    ("$some nested past maxDepth", {"m": _nested(10, {"$eq": 1})}),
+    ("quantified filters nested past maxDepth", {"a": {"$some": {"b": {"$some": {"c": {"$some": {"d": {"$some": {"e": {"$some": {"f": {"$some": {"g": {"$some": {"h": {"$some": {"i": {"$some": {"j": {"$some": {"k": 1}}}}}}}}}}}}}}}}}}}}}),
+    ("a $some under field-level $not past maxDepth", {"m": {"$not": _nested(9, {"$eq": 1})}}),
+]
+
+
+@pytest.mark.parametrize("name,filter", QUANTIFIED_PAST_THE_LIMITS, ids=[q[0] for q in QUANTIFIED_PAST_THE_LIMITS])
+def test_quantifiers_count_toward_the_limits_like_any_other_clause(name, filter):
+    # §7: $some and $every count toward the nesting-depth and clause limits. Limits are checked
+    # before the resource's schema, so the record need not have these paths.
+    problem = pets.validate(filter)
+    assert problem is not None, "accepted"
+    assert (problem.condition, problem.pointer) == ("query-too-complex", "/filter")
+
+
+def test_quantifiers_within_the_limits_pass():
+    assert pets.validate({"vaccinations": {"$some": {"$or": [{"vaccine": "rabies"}] * 90}}}) is None
+    assert grammar_only.validate({"m": _nested(9, {"$eq": 1})}) is None  # ten deep, the limit
+    tight = Validator(limits={"maxClauses": 3})
+    assert tight.validate({"tags": {"$some": {"$eq": "a"}}, "name": "x"}) is None  # tags, its condition, name
+    assert tight.validate({"tags": {"$some": {"$eq": "a"}}, "name": "x", "id": 1}).condition == "query-too-complex"
+
+
+def test_an_unsupported_operator_lists_what_is_accepted_where_it_was_written():
+    # §8: acceptedOperators is what the path accepts, or, for a logical operator, the logical ones.
+    problem = pets.validate({"name": {"$regex": "^A"}})
+    assert problem.condition == "unsupported-operator"
+    assert problem.extra["acceptedOperators"] == spec_json("examples", "pet.capabilities.json")["fields"]["name"]["operators"]
+    inside = pets.validate({"tags": {"$some": {"$gt": "a"}}})
+    assert (inside.condition, inside.pointer) == ("unsupported-operator", "/filter/tags/$some/$gt")
+    assert "$startsWith" in inside.extra["acceptedOperators"] and "$gt" not in inside.extra["acceptedOperators"]
+    schema = spec_json("examples", "pet.filter.json")
+    no_nor = {**schema, "properties": {k: v for k, v in schema["properties"].items() if k != "$nor"}}
+    logical = Validator(no_nor).validate({"$nor": [{"name": "x"}]})
+    assert (logical.condition, logical.pointer) == ("unsupported-operator", "/filter/$nor")
+    assert logical.extra["acceptedOperators"] == ["$and", "$or", "$not"]
+
+
+def test_inside_a_quantifier_over_scalars_there_are_no_member_paths():
+    # §8: inside a quantifier the list is of the members its elements hold; a string has none.
+    problem = pets.validate({"tags": {"$some": {"colour": "red"}}})
+    assert (problem.condition, problem.pointer) == ("unknown-field", "/filter/tags/$some/colour")
+    assert problem.extra["queryableFields"] == []

@@ -58,6 +58,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from . import grammar
 from .problem import Problem, escape
+from .validate import is_filter
 
 PROFILES = {
     "core": {"$and", "$or", "$nor", "$not", "$eq", "$ne", "$in", "$nin", "$gt", "$gte", "$lt", "$lte", "$exists", "$isNull", "$unknownAs"},
@@ -71,8 +72,10 @@ IMPLEMENTED = ("core", "strings", "ranges", "collections")
 _GRAMMAR = grammar()
 _LANGUAGE = set().union(*_GRAMMAR["x-profiles"].values())
 """Every operator of the language, implemented here or not."""
-_ON_A_FIELD = set(_GRAMMAR["$defs"]["ConstraintObject"]["properties"])
+_FIELD_OPERATORS = tuple(_GRAMMAR["$defs"]["ConstraintObject"]["properties"])
+_ON_A_FIELD = set(_FIELD_OPERATORS)
 """The operators a constraint object may hold: the language's, less the logical and reference ones."""
+_LOGICAL_OPERATORS = ("$and", "$or", "$nor", "$not")
 _REFERENCES = tuple(_GRAMMAR["x-profiles"]["refs"])
 
 DIALECTS = ("sqlite", "postgresql")
@@ -386,7 +389,8 @@ class _PgJson:
 
 class _Typed:
     """A value of a known class: a typed column, or an array's length. NULL stands for absent and
-    null alike, so ``$exists`` cannot be answered and is rejected (§4.2)."""
+    null alike, so ``$exists`` cannot be answered and is rejected, and an absent field is reported
+    as null: ``$isNull`` and ``$eq: null`` read NULL as null (§4.2, and the README)."""
 
     def __init__(self, value: ColumnElement, klass: str) -> None:
         self.value = value
@@ -416,16 +420,25 @@ class _Compiler:
     def at(self, path: tuple) -> str:
         return self.prefix + "".join(f"/{escape(p)}" for p in path)
 
-    def offered(self, op: str, path: tuple) -> None:
+    def accepted(self, acc=None) -> list[str]:
+        """§8's ``acceptedOperators``: with no accessor, the logical operators this compiler
+        accepts; with one, the operators it accepts on that value."""
+        if acc is None:
+            return [op for op in _LOGICAL_OPERATORS if op in self.operators]
+        return [op for op in _FIELD_OPERATORS if op in self.operators and not (op == "$exists" and isinstance(acc, _Typed))]
+
+    def offered(self, op: str, path: tuple, acc=None) -> None:
+        """Refuses ``op`` unless this compiler accepts it: a logical operator, or, with ``acc``,
+        one on that value."""
         if op not in _LANGUAGE:
             raise Problem("malformed-query", f"{op} is not an OpenPredicate operator.", self.at(path))
         if op not in self.operators:
-            raise Problem("unsupported-operator", f"{op} is not offered here.", self.at(path))
+            raise Problem("unsupported-operator", f"{op} is not offered here.", self.at(path), acceptedOperators=self.accepted(acc))
 
     # -- filters --------------------------------------------------------------------------------
 
-    def filter(self, node: Mapping[str, Any], path: tuple = (), scope: tuple[list, _SqliteJson | _PgJson] | None = None) -> ColumnElement:
-        """A filter over the record, or, with ``scope``, over one element of an array (§5.9)."""
+    def filter(self, node: Mapping[str, Any], path: tuple = (), scope: _SqliteJson | _PgJson | None = None) -> ColumnElement:
+        """A filter over the record, or, with ``scope``, over that element of an array (§5.9)."""
         parts = []
         for key, member in node.items():
             here = (*path, key)
@@ -439,42 +452,30 @@ class _Compiler:
             elif key.startswith("$") and not key.startswith("$$"):
                 raise Problem("malformed-query", f"{key} is not a logical operator.", self.at(here))
             else:
-                parts.append(self.constraint(self.accessor(key, here, scope), member, here, scope))
+                parts.append(self.constraint(self.accessor(key, here, scope), member, here))
         return and_(*parts) if len(parts) != 1 else parts[0]
-
-    def queryable_at(self, outer: list) -> list[str]:
-        """The paths exposed where an unknown one was written (§8): the allowlist, or, inside a
-        quantifier, the members of that array's elements as they are written there (§3.5)."""
-        if not outer:
-            return sorted(self.binding.fields)
-        prefix = _key_form(outer) + "."
-        return sorted(f[len(prefix):] for f in self.binding.fields if f.startswith(prefix) and f != prefix + "*")
 
     def accessor(self, key: str, path: tuple, scope):
         try:
             segments = parse_path(key)
         except ValueError as malformed:
             raise Problem("malformed-query", f"{malformed}.", self.at(path)) from None
-        outer = scope[0] if scope else []
-        # §3.5: inside a quantifier, the array's exposure covers its elements' members.
-        if not scope and not self.binding.allows(segments):
-            raise Problem("unknown-field", f'"{key}" is not a queryable path.', self.at(path), queryableFields=self.queryable_at(outer))
-        if scope:
-            acc = scope[1].at(segments, key)  # §3.4: paths resolve against the element
-            acc.segments = segments
-            return acc
+        # §3.5: inside a quantifier, the array's exposure covers its elements' members, so only a
+        # path at the record's level is checked, and the paths listed are the allowlist (§8).
+        if scope is None and not self.binding.allows(segments):
+            raise Problem("unknown-field", f'"{key}" is not a queryable path.', self.at(path), queryableFields=sorted(self.binding.fields))
+        if scope is not None:
+            return scope.at(segments, key)  # §3.4: paths resolve against the element
         if key in self.binding.columns:
             column = self.binding.columns[key]
             return _Typed(column, _column_class(column))
         if self.root is None:
             raise Problem("unknown-field", f'"{key}" is not stored anywhere this endpoint can read.', self.at(path))
-        acc = self.root.at(segments, key)
-        acc.segments = segments
-        return acc
+        return self.root.at(segments, key)
 
     # -- constraints ----------------------------------------------------------------------------
 
-    def constraint(self, acc, node: Any, path: tuple, scope=None) -> ColumnElement:
+    def constraint(self, acc, node: Any, path: tuple) -> ColumnElement:
         if not isinstance(node, dict):
             return self.eq(acc, node, path)  # §5.1: a bare scalar is $eq
         parts = []
@@ -482,16 +483,16 @@ class _Compiler:
             here = (*path, op)
             if op in _LANGUAGE and op not in _ON_A_FIELD:
                 raise Problem("malformed-query", f"{op} is not an operator on a field.", self.at(here))
-            self.offered(op, here)
+            self.offered(op, here, acc)
             if op != "$unknownAs":
-                parts.append(self.operator(acc, op, operand, here, scope))
+                parts.append(self.operator(acc, op, operand, here))
         clause = and_(*parts) if len(parts) != 1 else parts[0]
         if "$unknownAs" in node:
             # §4.6: resolves this constraint object's UNKNOWN, after any $not in it.
             clause = func.coalesce(clause, literal(bool(node["$unknownAs"]), Boolean))
         return clause
 
-    def operator(self, acc, op: str, operand: Any, path: tuple, scope) -> ColumnElement:
+    def operator(self, acc, op: str, operand: Any, path: tuple) -> ColumnElement:
         if op == "$eq":
             return self.eq(acc, operand, path)
         if op == "$ne":
@@ -502,8 +503,10 @@ class _Compiler:
         if op in _ORDER:
             return self.order(acc, op, operand, path)
         if op == "$exists":
-            if isinstance(acc, _Typed) or not acc.can_be_absent:
-                raise Problem("unsupported-operator", "$exists cannot be answered here: absent and null are stored alike.", self.at(path))
+            if isinstance(acc, _Typed):
+                raise Problem("unsupported-operator", "$exists cannot be answered here: this column stores absent and null alike.", self.at(path), acceptedOperators=self.accepted(acc))
+            if not acc.can_be_absent:
+                return true() if operand else false()  # an array's element is always present (§5.10)
             return not_(acc.missing()) if operand else acc.missing()
         if op == "$isNull":
             if isinstance(acc, _Typed):
@@ -511,15 +514,15 @@ class _Compiler:
             is_null = acc.is_null() if operand else not_(acc.is_null())
             return case((acc.missing(), null()), else_=is_null) if acc.can_be_absent else is_null
         if op == "$not":
-            return not_(self.constraint(acc, operand, path, scope))  # §5.13
+            return not_(self.constraint(acc, operand, path))  # §5.13
         if op in ("$like", "$nlike", "$ilike", "$nilike"):
             return self.like(acc, op, operand)
         if op in ("$startsWith", "$endsWith", "$contains"):
             return self.substring(acc, op, operand)
         if op in ("$between", "$nbetween"):
             lo, hi = operand
-            self.plain(lo, (*path, 0))
-            self.plain(hi, (*path, 1))
+            self.plain(acc, lo, (*path, 0))
+            self.plain(acc, hi, (*path, 1))
             if _class_of(lo) != _class_of(hi):
                 return null()  # §5.3: mixed-type bounds are UNKNOWN
             if lo > hi:
@@ -531,12 +534,12 @@ class _Compiler:
             inside = and_(self.order(acc, "$gte", lo, path), self.order(acc, "$lte", hi, path))
             return inside if op == "$between" else not_(inside)
         if op in PROFILES["collections"]:
-            return self.collection(acc, op, operand, path, scope)
-        raise Problem("unsupported-operator", f"{op} is not implemented here.", self.at(path))
+            return self.collection(acc, op, operand, path)
+        raise Problem("unsupported-operator", f"{op} is not implemented here.", self.at(path), acceptedOperators=self.accepted(acc))
 
     # -- core -----------------------------------------------------------------------------------
 
-    def plain(self, operand: Any, path: tuple) -> None:
+    def plain(self, acc, operand: Any, path: tuple) -> None:
         """An operand has to be a value. `refs` is not implemented (§5.11), so a `$field` or a
         `$literal` is refused rather than compared as an object holding that member (§2.1); and
         no other object operand may have a `$` member, which is reserved for those two."""
@@ -544,14 +547,14 @@ class _Compiler:
             return
         reserved = [k for k in operand if k.startswith("$")]
         if len(operand) == 1 and reserved and reserved[0] in _REFERENCES:
-            self.offered(reserved[0], (*path, reserved[0]))
+            self.offered(reserved[0], (*path, reserved[0]), acc)
         if reserved:
             raise Problem("malformed-query", "An object operand's members cannot begin with $ unless it is a $field or a $literal.", self.at(path))
 
     def eq(self, acc, operand: Any, path: tuple) -> ColumnElement:
         """§5.1, §4.2, §4.3: absent is UNKNOWN; null is UNKNOWN unless the operand is null; a
         different type is FALSE."""
-        self.plain(operand, path)
+        self.plain(acc, operand, path)
         klass = _class_of(operand)
         if isinstance(acc, _Typed):
             if klass == "null":
@@ -570,7 +573,7 @@ class _Compiler:
 
     def order(self, acc, op: str, operand: Any, path: tuple) -> ColumnElement:
         """§5.2: two numbers or two strings, otherwise UNKNOWN. Strings by code point."""
-        self.plain(operand, path)
+        self.plain(acc, operand, path)
         klass = _class_of(operand)
         if klass not in ("number", "string"):
             return null()
@@ -622,7 +625,7 @@ class _Compiler:
 
     # -- collections (§5.8, §5.9) ---------------------------------------------------------------
 
-    def collection(self, acc, op: str, operand: Any, path: tuple, scope) -> ColumnElement:
+    def collection(self, acc, op: str, operand: Any, path: tuple) -> ColumnElement:
         if isinstance(acc, _Typed):
             return null()  # a typed column never holds an array
         each, element = acc.each()
@@ -632,11 +635,10 @@ class _Compiler:
             # Every member of the operand equals some element: set semantics, two-valued.
             body = and_(*[self.has(acc, m, (*path, n)) for n, m in enumerate(operand)])
         else:
-            outer = [*(scope[0] if scope else []), *getattr(acc, "segments", [])]
-            if isinstance(operand, dict) and _is_filter(operand):
-                condition = self.filter(operand, path, (outer, element))
+            if is_filter(operand):
+                condition = self.filter(operand, path, element)
             else:
-                condition = self.constraint(element, operand, path, (outer, element))
+                condition = self.constraint(element, operand, path)
             # Two-valued over elements: only TRUE satisfies, so UNKNOWN never makes the quantifier UNKNOWN.
             satisfied = func.coalesce(condition, false())
             if op == "$some":
@@ -648,24 +650,6 @@ class _Compiler:
     def has(self, acc: _SqliteJson | _PgJson, member: Any, path: tuple) -> ColumnElement:
         each, element = acc.each()
         return exists(select(literal(1)).select_from(each).where(func.coalesce(self.eq(element, member, path), false()) == true()))
-
-
-def _is_filter(node: Mapping[str, Any]) -> bool:
-    """§5.8: a quantifier's operand is a Filter if the first member that can only belong to one
-    is a field path, `$and`, `$or` or `$nor`, looking through `$not`; otherwise a constraint."""
-    def classify(n: Mapping[str, Any]) -> bool | None:
-        for key, member in n.items():
-            if not key.startswith("$") or key.startswith("$$") or key in ("$and", "$or", "$nor"):
-                return True
-            if key == "$not" and isinstance(member, dict):
-                inner = classify(member)
-                if inner is not None:
-                    return inner
-                continue
-            return False
-        return None
-
-    return classify(node) or False
 
 
 def compile_filter(

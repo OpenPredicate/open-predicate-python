@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
 
 from openpredicate import Problem, Validator
-from openpredicate.sql import Binding, compile_filter, parse_path
+from openpredicate.sql import IMPLEMENTED, Binding, compile_filter, parse_path
 
 from conftest import SPEC
 from store import BACKENDS, Store, pets
@@ -377,3 +377,42 @@ def test_exposing_an_array_exposes_its_elements_members():
         compile_filter({"colour": "red"}, binding)
     assert raised.value.condition == "unknown-field"
     assert raised.value.extra["queryableFields"] == ["name", "vaccinations"]
+
+
+# -- §8: an unsupported operator says what is accepted where it was written ----------------------
+
+
+def test_an_unsupported_operator_carries_the_accepted_operators():
+    def accepted(filter, binding, profiles=IMPLEMENTED):
+        with pytest.raises(Problem) as caught:
+            compile_filter(filter, binding, profiles=profiles)
+        assert caught.value.condition == "unsupported-operator"
+        return caught.value.extra["acceptedOperators"]
+
+    on_name = accepted({"name": {"$like": "a%"}}, document, ["core"])
+    assert on_name == ["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$isNull", "$not", "$unknownAs"]
+    assert accepted({"name": {"$eq": {"$field": "status"}}}, document, ["core"]) == on_name  # a reference too
+    assert "$regex" not in accepted({"name": {"$regex": "^a"}}, document)
+    # A typed column cannot answer $exists (§4.2), so it is not among what the column accepts.
+    on_status = accepted({"status": {"$exists": True}}, typed)
+    assert "$like" in on_status and "$exists" not in on_status
+    # A logical operator lists the logical operators accepted: here, none.
+    assert accepted({"$and": [{"name": {"$like": "a%"}}]}, document, ["strings"]) == []
+    assert accepted({"name": {"$eq": "a"}}, document, ["strings"]) == ["$like", "$nlike", "$ilike", "$nilike", "$startsWith", "$endsWith", "$contains"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_an_element_always_exists(backend):
+    # §5.10: $exists is total, and an array's element is present. r3 has no tags; r2's are empty.
+    assert stores[backend].search({"tags": {"$some": {"$exists": True}}}) == ["r1", "r4"]
+    assert stores[backend].search({"tags": {"$every": {"$exists": False}}}) == ["r2"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_typed_column_reports_an_absent_field_as_null(backend):
+    # §4.2: a store that can't tell absent from null documents which it reports. The README says
+    # null; the document binding keeps them apart. n3's status is null, n4 has none.
+    store = nullable[backend]
+    assert store.search({"status": {"$isNull": True}}) == ["n3"]
+    assert store.search({"status": {"$isNull": True}}, "hybrid") == ["n3", "n4"]
+    assert store.search({"$not": {"status": {"$ne": None}}}, "hybrid") == ["n3", "n4"]
