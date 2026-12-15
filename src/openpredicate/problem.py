@@ -35,7 +35,9 @@ def pointer(path: list[object] | tuple[object, ...], prefix: str = "") -> str:
 class Problem(Exception):
     """A rejected filter. ``condition`` is one of the five §8 conditions; ``pointer`` is a JSON
     Pointer into the request body. ``extra`` carries the recovery members §8 recommends:
-    ``queryableFields`` for ``unknown-field``, ``accepted`` for ``invalid-operand``."""
+    ``queryableFields`` for ``unknown-field``, ``acceptedOperators`` for ``unsupported-operator``
+    (the operators accepted where the clause was written: the path's, or the logical operators),
+    and ``accepted`` for ``invalid-operand``."""
 
     def __init__(self, condition: Condition, detail: str, pointer: str = "", **extra: Any) -> None:
         super().__init__(f"{condition}: {detail}")

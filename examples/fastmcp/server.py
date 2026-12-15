@@ -34,7 +34,7 @@ from typing import Any
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import Tool
-from sqlalchemy import JSON, Boolean, Column, Float, MetaData, String, Table, create_engine, insert, select
+from sqlalchemy import JSON, Column, MetaData, String, Table, create_engine, insert, select
 from sqlalchemy.pool import StaticPool
 
 from openpredicate import Problem, Validator
@@ -45,7 +45,13 @@ FILTER_SCHEMA = json.loads((HERE / "pet.filter.json").read_text("utf-8"))
 CAPABILITIES = json.loads((HERE / "pet.capabilities.json").read_text("utf-8"))
 RECORDS = json.loads((HERE / "pets.json").read_text("utf-8"))
 
-# -- the store: a document column, and a few paths promoted to typed columns -----------------------
+# -- the store: a document column, and one path promoted to a typed column -------------------------
+#
+# A typed column stores an absent field and a null one alike, as NULL, so it cannot answer `$exists`
+# (SPEC.md §4.2) and the compiler rejects it there. So only `status` is promoted: the capability
+# document and the filter schema offer `$exists` on every other path, and a published document
+# lists only what the server accepts (§2.1, §2.2). A path promoted to a column would have to leave
+# `$exists` out of its `operators`, and the document `core` out of its `profiles`.
 
 metadata = MetaData()
 pets = Table(
@@ -53,8 +59,6 @@ pets = Table(
     metadata,
     Column("id", String, primary_key=True),
     Column("status", String, nullable=False),
-    Column("weight_kg", Float),
-    Column("neutered", Boolean),
     Column("doc", JSON, nullable=False),
 )
 engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
@@ -62,13 +66,13 @@ metadata.create_all(engine)
 with engine.begin() as conn:
     conn.execute(
         insert(pets),
-        [{"id": r["id"], "status": r["status"], "weight_kg": r.get("weightKg"), "neutered": r.get("neutered"), "doc": r} for r in RECORDS],
+        [{"id": r["id"], "status": r["status"], "doc": r} for r in RECORDS],
     )
 
 # What a filter may name: the capability document's fields, with the two objects exposed whole so
 # that paths inside them, and inside vaccinations' elements, resolve. internalNotes is not there.
 FIELDS = [*CAPABILITIES["fields"], "shelter.*", "vaccinations.*"]
-BINDING = Binding(fields=FIELDS, document=pets.c.doc, columns={"status": pets.c.status, "weightKg": pets.c.weight_kg})
+BINDING = Binding(fields=FIELDS, document=pets.c.doc, columns={"status": pets.c.status})
 VALIDATOR = Validator(FILTER_SCHEMA, capabilities=CAPABILITIES)
 PUBLIC = [k for k, v in json.loads((HERE / "pet.filter.json").read_text("utf-8")).get("properties", {}).items() if not k.startswith("$") and "." not in k]
 
