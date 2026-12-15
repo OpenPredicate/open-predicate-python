@@ -78,6 +78,20 @@ def test_the_tool_names_its_capability_document_and_the_server_serves_it():
     assert json.loads(content.text) == spec_json("examples", "pet.capabilities.json")
 
 
+def test_the_capability_document_lists_only_what_the_tool_accepts():
+    # SPEC.md §2.1, §2.2: a published document lists only accepted operators, and `profiles` only
+    # profiles implemented in full. $exists is the operator a typed column cannot answer (§4.2).
+    document = json.loads(server.CAPABILITIES_TEXT)
+    listing = [path for path, field in document["fields"].items() if "$exists" in field["operators"]]
+    assert "weightKg" in listing
+    for path in listing:
+        for present in (True, False):
+            result = call({path: {"$exists": present}})
+            assert not result.is_error, (path, result.content[0].text)
+    for path in server.BINDING.columns:
+        assert "$exists" not in document["fields"][path]["operators"], path
+
+
 def test_internal_notes_are_never_returned():
     pets = call({"name": {"$startsWith": ""}}, limit=50).structured_content["data"]
     assert len(pets) == len(server.RECORDS)
