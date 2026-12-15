@@ -198,8 +198,9 @@ class Binding:
 
     ``fields`` is the set of paths a filter may name, and it is required: an allowlist nobody
     configured is an allowlist that allows everything (§3.5, §7). An entry ending in ``.*`` exposes
-    every path under it. Paths inside a quantifier are named from the record:
-    ``vaccinations.vaccine`` for ``{"vaccinations": {"$some": {"vaccine": ...}}}``. ``columns``
+    every path under it. Exposing an array exposes its elements' members (§3.5), so a path inside
+    a quantifier over an allowed array is allowed with it. An endpoint whose array elements hold a
+    member it keeps private does not allow the array. ``columns``
     maps paths to typed columns; every other allowed path is read from ``document``, a JSON column
     holding the whole record.
 
@@ -455,7 +456,8 @@ class _Compiler:
         except ValueError as malformed:
             raise Problem("malformed-query", f"{malformed}.", self.at(path)) from None
         outer = scope[0] if scope else []
-        if not self.binding.allows([*outer, *segments]):
+        # §3.5: inside a quantifier, the array's exposure covers its elements' members.
+        if not scope and not self.binding.allows(segments):
             raise Problem("unknown-field", f'"{key}" is not a queryable path.', self.at(path), queryableFields=self.queryable_at(outer))
         if scope:
             acc = scope[1].at(segments, key)  # §3.4: paths resolve against the element

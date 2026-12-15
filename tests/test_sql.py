@@ -168,8 +168,8 @@ typed = Binding(fields=["status"], document=pets.c.doc, columns={"status": pets.
 def test_the_allowlist_is_enforced_at_every_depth():
     assert problem({"secret": 1}, document) == ("unknown-field", "/filter/secret")
     assert problem({"$or": [{"name": "a"}, {"secret": 1}]}, document) == ("unknown-field", "/filter/$or/1/secret")
-    # Inside a quantifier, a path is named from the record: items.sku, not sku.
-    assert problem({"items": {"$some": {"sku": "A1"}}}, document) == ("unknown-field", "/filter/items/$some/sku")
+    # Inside a quantifier over an allowed array, the elements' members come with it (§3.5).
+    compile_filter({"items": {"$some": {"sku": "A1"}}}, document)
     compile_filter({"shelter.city": "Athens", "shelter.address.street": "x"}, document)  # a subtree entry
 
 
@@ -368,15 +368,12 @@ def test_scalars_inside_an_operand_are_bound():
     assert "DROP" not in str(compiled)
 
 
-def test_an_elements_members_are_exposed_one_by_one():
-    # §3.5: exposing vaccinations exposes the array, not the members of its elements.
-    binding = Binding(fields=["vaccinations", "vaccinations.vaccine", "name"], document=pets.c.doc)
+def test_exposing_an_array_exposes_its_elements_members():
+    # §3.5: allowing vaccinations allows every member of its elements, at every depth.
+    binding = Binding(fields=["vaccinations", "name"], document=pets.c.doc)
     compile_filter({"vaccinations": {"$some": {"vaccine": "rabies"}}}, binding)
-    with pytest.raises(Problem) as raised:
-        compile_filter({"vaccinations": {"$every": {"boosterDue": {"$exists": True}}}}, binding)
-    assert raised.value.condition == "unknown-field"
-    assert raised.value.pointer == "/filter/vaccinations/$every/boosterDue"
-    assert raised.value.extra["queryableFields"] == ["vaccine"]
+    compile_filter({"vaccinations": {"$every": {"boosterDue": {"$exists": True}}}}, binding)
     with pytest.raises(Problem) as raised:
         compile_filter({"colour": "red"}, binding)
-    assert raised.value.extra["queryableFields"] == ["name", "vaccinations", "vaccinations.vaccine"]
+    assert raised.value.condition == "unknown-field"
+    assert raised.value.extra["queryableFields"] == ["name", "vaccinations"]
