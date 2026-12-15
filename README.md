@@ -96,7 +96,7 @@ Two things in it are easy to get wrong:
   `isError: true`, so the model reads the §8 problem, condition and pointer included. A JSON-RPC
   error would never reach the model.
 
-The server also publishes the capability document, which SPEC.md §2.2 requires. A tool call has no
+The server also publishes the capability document, which SPEC.md §2.2 makes optional. A tool call has no
 collection URL to append `/capabilities` to, so the document is a resource,
 `openpredicate://pets/capabilities` (`application/json`). The tool names that URI in its `_meta`
 under `tech.openpredicate/capabilities`.
