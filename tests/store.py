@@ -87,9 +87,10 @@ class Store:
         self.bindings = {
             # Every path read out of the JSON document.
             "document": Binding(fields=fields, document=c.doc, dialect=backend),
-            # Three paths promoted to typed columns, the rest from the document. The vectors'
-            # status is never absent, so promoting it cannot change an answer; species and
-            # weightKg are absent on some records, which a column stores as NULL.
+            # Two paths promoted to typed columns, the rest from the document. The vectors' status
+            # and weightKg are never absent or null, so promoting them cannot change an answer. The
+            # table's species column is not bound: species is absent on a record, and a column
+            # would store that as NULL, which cannot be told from null (§4.2).
             "hybrid": Binding(fields=fields, document=c.doc, columns={"status": c.status, "weightKg": c.weight_kg}, dialect=backend),
         }
 
